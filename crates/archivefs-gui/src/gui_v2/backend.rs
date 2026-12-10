@@ -38,6 +38,14 @@ pub(super) struct Preferences {
     pub cheat_tracking_dismissed: std::collections::BTreeSet<String>,
     #[serde(default = "default_beginner_hints_enabled")]
     pub beginner_hints_enabled: bool,
+    /// Amiga display choices for Amiberry floppy games; read again by the
+    /// launch itself (`archivefs_core::launch::amiga_display`). The default
+    /// is not written, so a first-start save is unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "archivefs_core::launch::AmigaDisplaySettings::is_default"
+    )]
+    pub amiga_display: archivefs_core::launch::AmigaDisplaySettings,
     /// Automatic background identification against the installed
     /// catalogues (Check Games). On unless the person switched it off.
     /// The default is not written, so a first-start save is unchanged.
@@ -65,6 +73,12 @@ pub(super) struct Preferences {
     /// Interface scale used with the Simple v1 shell; 1.0 when absent.
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
+    /// Sidebar entries pinned to the top, by stable id. Not written while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nav_pinned: Vec<String>,
+    /// Sidebar groups the person collapsed. Not written while empty.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub nav_collapsed: std::collections::BTreeSet<String>,
     /// How Favourites and collections are listed. The default is not
     /// written, so a first-start save is unchanged.
     #[serde(
@@ -106,6 +120,7 @@ impl Default for Preferences {
             welcome_dismissed: false,
             cheat_tracking_dismissed: Default::default(),
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
@@ -113,6 +128,8 @@ impl Default for Preferences {
             simple_shell: true,
             classic_view: false,
             ui_scale: 1.0,
+            nav_pinned: Vec::new(),
+            nav_collapsed: Default::default(),
             collection_sort: Default::default(),
             one_per_game: Default::default(),
         }
@@ -142,6 +159,12 @@ pub(super) enum Command {
     },
     Load {
         scan: bool,
+        /// The scan job's Activity cancel flag: the scan stops between
+        /// sources (and between arcade sets), keeping what is finished.
+        cancel: Arc<AtomicBool>,
+        /// Carry on a stopped scan from here (Resume) instead of scanning
+        /// every source. Only used with `scan`.
+        resume: Option<archivefs_core::ScanStoppedAt>,
     },
     EnvironmentCheck,
     LoadRommLibrary,
@@ -185,6 +208,10 @@ pub(super) enum Command {
     FolderSystems {
         action: super::confirmed_folders_page::FolderAction,
     },
+    /// Read, add or rescan the game folders (Manage Folders).
+    LibraryFolders {
+        action: super::library_folders_page::FolderAction,
+    },
     /// Remove the person's own system choice for one game.
     ClearSystem {
         archive_id: i64,
@@ -224,6 +251,14 @@ pub(super) enum Command {
     StorageReview {
         library: SharedLibrary,
     },
+    Recompress {
+        request: Box<super::storage_recompress::Request>,
+        cancel: Arc<AtomicBool>,
+    },
+    RecompressUndo {
+        journal_dir: PathBuf,
+        transaction_id: String,
+    },
     MediaSetReview {
         library: SharedLibrary,
         key: usize,
@@ -231,6 +266,15 @@ pub(super) enum Command {
     DiscLookup {
         library: SharedLibrary,
         game: i64,
+    },
+    /// Save "these files are discs 1..N of one game", as the player said.
+    ConfirmDiscOrder {
+        discs: Vec<PathBuf>,
+        records: Vec<archivefs_core::media_set::MediaRecord>,
+    },
+    /// Remove the player's confirmation naming these discs.
+    RemoveDiscOrder {
+        discs: Vec<PathBuf>,
     },
     MissingPreview,
     MissingApply {
@@ -273,6 +317,7 @@ pub(super) enum Command {
         state: Box<PlayingLibraryPageState>,
         generation: u64,
         kind: super::PlayingLibraryJobKind,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     },
     CanonicalOrganisation {
         state: Box<crate::rom_organisation_page::RomOrganisationPageState>,
@@ -281,7 +326,14 @@ pub(super) enum Command {
         cancel: Arc<AtomicBool>,
     },
     PersistentStateInventory {
+        /// Roots a caller already has. The save locations on this computer
+        /// are found by the worker, never on the page's thread.
         roots: Vec<archivefs_core::persistent_state_inventory::PersistentStateRoot>,
+        /// The library's verified cartridge keys (EmuWiz's Snes9x folders
+        /// are named by them).
+        snes9x_keys: Vec<String>,
+        /// The library's games, for states matched by file name.
+        games: Vec<archivefs_core::save_library::state_names::Candidate>,
         generation: u64,
     },
     SaveSnapshotHistory {
@@ -342,6 +394,7 @@ pub(super) enum Payload {
         archive_id: i64,
     },
     FolderSystems(super::confirmed_folders_page::FolderSystems),
+    LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
     /// A confirmed setup action finished; the plain sentence to show.
@@ -379,12 +432,16 @@ pub(super) enum Payload {
     EquivalentScan(Box<super::equivalent_duplicates::EquivalentScan>),
     EquivalentApplied(Box<DuplicateRepairRecord>),
     StorageReview(Box<super::storage_review::StorageReview>),
+    Recompressed(Box<super::storage_recompress::Done>),
+    RecompressUndone(String),
     /// `None`: the check was stopped, so there is no new answer.
     Reconciliation(Option<Arc<super::library_reconciliation::View>>),
     ReconciliationHashes(super::library_reconciliation::HashRun),
     ReconciliationSupportCheck(Box<super::library_reconciliation::SupportCheckRun>),
     MediaSetReview(Box<super::media_sets::MediaSetReview>),
     DiscLookup(Option<Box<super::game_detail_facts::DiscLookup>>),
+    /// A player's disc order was saved or removed; what to say.
+    DiscOrderChanged(String),
     MissingPreview(Box<archivefs_core::catalogue_health::ForgetMissingPlan>),
     MissingApplied(Box<archivefs_core::catalogue_health::ForgetMissingResult>),
     MissingUndone(usize),
@@ -414,6 +471,14 @@ pub(super) enum Payload {
         cheat_failures: Vec<archivefs_core::sram_provenance::CheatTrackingFailure>,
         adoption_offers: Vec<archivefs_core::sram_provenance::AdoptionOffer>,
         adopted: Vec<archivefs_core::sram_provenance::AdoptedSave>,
+        /// The person's remembered game choices for states, as read by the
+        /// worker, and each listed state's file-name match.
+        state_names: archivefs_core::save_library::state_names::Associations,
+        name_matches: super::saves_states::NameMatches,
+        /// When each listed save last changed (seconds since the epoch), read
+        /// by the worker: the Save Centre shows dates, and the page thread
+        /// never touches a file.
+        modified: super::save_centre_rows::Modified,
         generation: u64,
     },
     SaveTracking(Result<String, String>),
@@ -529,6 +594,7 @@ impl SpawnWorkerThread for std::thread::Builder {
         self.spawn(move || {
             #[cfg(test)]
             archivefs_core::test_environment::enter_test_data_scope(data_scope);
+            crate::launch_readiness_page::allow_file_reads_on_this_thread();
             work()
         })
     }
@@ -549,6 +615,7 @@ where
     std::thread::spawn(move || {
         #[cfg(test)]
         archivefs_core::test_environment::enter_test_data_scope(data_scope);
+        crate::launch_readiness_page::allow_file_reads_on_this_thread();
         work()
     })
 }
@@ -750,6 +817,18 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::DiscLookup { library, game } => Ok(Payload::DiscLookup(
             super::game_detail_facts::look_up(&library, game).map(Box::new),
         )),
+        Command::ConfirmDiscOrder { discs, records } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::confirm_disc_order(&database, &discs, &records)?,
+            ))
+        }
+        Command::RemoveDiscOrder { discs } => {
+            let database = default_database_path().map_err(|error| error.to_string())?;
+            Ok(Payload::DiscOrderChanged(
+                super::media_sets::remove_disc_order(&database, &discs)?,
+            ))
+        }
         Command::ReconcileLibrary {
             library,
             hashes,
@@ -788,6 +867,20 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::StorageReview { library } => Ok(Payload::StorageReview(Box::new(
             super::storage_review::analyse(&library),
         ))),
+        Command::Recompress { request, cancel } => {
+            let mut send = |progress| {
+                let _ = answers.send(Event::Progress { id, progress });
+            };
+            super::storage_recompress::run(&request, &cancel, &mut send)
+                .map(|done| Payload::Recompressed(Box::new(done)))
+        }
+        Command::RecompressUndo {
+            journal_dir,
+            transaction_id,
+        } => {
+            super::storage_recompress::undo(&journal_dir, &transaction_id, &AtomicBool::new(false))
+                .map(Payload::RecompressUndone)
+        }
         Command::MissingPreview => Ok(Payload::MissingPreview(Box::new(
             super::missing_review::preview()?,
         ))),
@@ -848,13 +941,29 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 snapshot,
             })
         }
-        Command::Load { scan } => {
+        Command::Load {
+            scan,
+            cancel,
+            resume,
+        } => {
             let mut scan_note = None;
+            let mut scan_stopped_at = None;
             let scan_warning = if scan {
-                let summary = archivefs_core::scan_all_enabled_sources_default()
-                    .map_err(|error| error.to_string())?;
-                scan_note = scan_mount_note(&summary);
-                scan_warning_text(&summary)
+                let mut send = |progress| {
+                    let _ = answers.send(Event::Progress { id, progress });
+                };
+                let mut control = archivefs_core::ScanControl::new(&cancel, &mut send);
+                let summary = match &resume {
+                    Some(from) => archivefs_core::resume_scan_controlled(from, &mut control),
+                    None => {
+                        archivefs_core::scan_all_enabled_sources_controlled(&mut control).map(Some)
+                    }
+                }
+                .map_err(|error| error.to_string())?;
+                scan_stopped_at = control.stopped_at.take();
+                let note = summary.as_ref().and_then(scan_mount_note);
+                scan_note = note;
+                summary.as_ref().and_then(scan_warning_text)
             } else {
                 None
             };
@@ -862,10 +971,14 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             let sources = archivefs_core::load_source_folder_configs_default()
                 .map(|sources| sources.iter().filter(|source| source.enabled).count())
                 .unwrap_or_default();
+            // What RPCS3 has installed now, before the Library is read:
+            // looked at off this thread and waited for a few seconds at most.
+            super::installed_look::sync_installed_games(&path);
             let mut library = load_library(&path)?;
             library.sources = sources;
             library.scan_warning = scan_warning;
             library.scan_note = scan_note;
+            library.scan_stopped_at = scan_stopped_at;
             Ok(Payload::Library(Arc::new(library)))
         }
         Command::Filter {
@@ -912,6 +1025,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                         Some(
                             archivefs_core::ArchiveKind::ArcadeSetDirectory
                                 | archivefs_core::ArchiveKind::ScummVmDirectory
+                                | archivefs_core::ArchiveKind::GameDirectory
                         )
                     ) && game.archive.absolute_path.is_dir());
                 let status = if !is_present {
@@ -951,6 +1065,9 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
         Command::FolderSystems { action } => {
             let path = default_database_path().map_err(|error| error.to_string())?;
             super::confirmed_folders_page::run(&path, &action).map(Payload::FolderSystems)
+        }
+        Command::LibraryFolders { action } => {
+            super::library_folders_page::run(&action).map(Payload::LibraryFolders)
         }
         Command::ClearSystem {
             archive_id,
@@ -1155,8 +1272,11 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             mut state,
             generation,
             kind,
+            cancel,
         } => {
             match kind {
+                super::PlayingLibraryJobKind::PrepareUndoPreview => state
+                    .prepare_undo_preview(crate::playing_library_page::game_file_reader(), &cancel),
                 super::PlayingLibraryJobKind::PreviewRomm => state.preview_romm(),
                 super::PlayingLibraryJobKind::ApplyRomm => state.confirm_romm_apply(),
                 super::PlayingLibraryJobKind::PreviewRetroDeck => state.preview_retrodeck(),
@@ -1217,7 +1337,17 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                 kind,
             })
         }
-        Command::PersistentStateInventory { roots, generation } => {
+        Command::PersistentStateInventory {
+            mut roots,
+            snes9x_keys,
+            games,
+            generation,
+        } => {
+            roots.extend(super::saves_states::configured_roots());
+            roots.extend(super::saves_states::emuwiz_snes9x_roots(snes9x_keys));
+            let state_names = archivefs_core::save_library::state_names::default_path()
+                .map(|path| archivefs_core::save_library::state_names::Associations::load(&path))
+                .unwrap_or_default();
             #[allow(unused_mut)]
             let mut inventory =
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
@@ -1229,7 +1359,13 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
                     &mut inventory,
                 );
             }
+            let name_matches =
+                super::saves_states::name_matches(&inventory.records, &state_names, &games);
+            let modified = super::save_centre_rows::modified_times(&inventory.records);
             Ok(Payload::PersistentStateInventory {
+                state_names,
+                name_matches,
+                modified,
                 inventory,
                 cheat_failures: archivefs_core::sram_provenance::cheat_tracking_failures(),
                 adoption_offers: archivefs_core::sram_provenance::adoption_offers(),
@@ -1508,9 +1644,17 @@ pub(super) fn load_library_with_catalogues(
     }
     use archivefs_core::catalogue_health::{FolderFinding, FolderState};
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
+    // The Library asks for installed games explicitly; every file tool reads
+    // through loaders that never return them.
     let archives = database
-        .load_archives()
+        .load_library_archives()
         .map_err(|error| error.to_string())?;
+    let installed: std::collections::HashMap<i64, archivefs_core::InstalledGameRow> = database
+        .installed_game_rows()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|row| (row.archive_id, row))
+        .collect();
     // EmuWiz's own applied renames are evidence that an old row has moved. They
     // sit beside the database; nothing is written.
     let renames = path
@@ -1527,6 +1671,13 @@ pub(super) fn load_library_with_catalogues(
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|source| source.id)
+        // An installer's game folder is a current location too, although it
+        // is never one of the configured folders.
+        .chain(
+            database
+                .installed_game_source_ids()
+                .map_err(|error| error.to_string())?,
+        )
         .collect();
     let matched: std::collections::HashSet<i64> = [
         archivefs_core::dat::set::SetState::Complete,
@@ -1542,6 +1693,24 @@ pub(super) fn load_library_with_catalogues(
     // any other error (permission, I/O) keeps it listed.
     // Storage that does not answer is given up, never waited for.
     let gate = archivefs_core::bounded_paths::PathGate::new();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            &database, &archives, sources, &gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        &gate,
+    );
+    saved_media_sets.extend(confirmed);
     let mut library =
         Library::with_history_retiring(archives, &renames, Some(&configured), |path| {
             let file = path.to_path_buf();
@@ -1560,6 +1729,15 @@ pub(super) fn load_library_with_catalogues(
             },
         ),
     );
+    for game in &mut library.games {
+        game.installed_unchecked = installed
+            .get(&game.archive.id)
+            .is_some_and(|row| row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked);
+    }
+    library.installed = installed;
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
     library.identity_context = super::library::IdentityContext {
         inventory: crate::dat_catalogue_picker::reference_inventory(),
         matched,

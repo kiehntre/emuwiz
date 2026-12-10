@@ -375,6 +375,22 @@ impl ArchiveFsApp {
                     .set_configuration_folder(emulator, None);
                 self.start_doctor_scan(context.clone());
             }
+            Some(emulator_setup_page::EmulatorSetupAction::StartXeniaOnce(executable)) => {
+                let started = archivefs_core::patch_manager::xenia_data_home_from_environment()
+                    .ok_or_else(|| "the home folder is unknown".to_string())
+                    .and_then(|data_home| {
+                        archivefs_core::launch::xenia_first_start::start_xenia_for_first_setup(
+                            &executable,
+                            &data_home,
+                        )
+                    });
+                if let Err(reason) = started {
+                    self.emulator_readiness.emulator_setup_page.reject(
+                        crate::emulator_setup_overrides::OverridableEmulator::Xenia,
+                        format!("Xenia was not started: {reason}."),
+                    );
+                }
+            }
             None => {}
         }
     }
@@ -766,10 +782,6 @@ impl ArchiveFsApp {
             if let Some(headline) = readiness.headline {
                 ui.label(egui::RichText::new(headline).strong());
             }
-            self.emulator_readiness
-                .retroarch_installation_picker
-                .show(ui, context);
-            ui.add_space(theme::SECTION_GAP);
             ui.label(readiness.sentence.as_str());
             if scanning {
                 ui.horizontal(|ui| {
@@ -870,6 +882,14 @@ impl ArchiveFsApp {
                     widgets::StatusTone::Blocked,
                 );
             }
+            // After the card's own recovery actions and their results, so
+            // the installation choice and its explanation never push "Try
+            // again", "Choose folder" or a refused folder out of sight.
+            ui.add_space(theme::SECTION_GAP);
+            self.emulator_readiness
+                .retroarch_installation_picker
+                .show(ui, context);
+            ui.add_space(theme::SECTION_GAP);
             egui::CollapsingHeader::new("Technical details")
                 .id_salt("retroarch-core-folder-technical")
                 .default_open(false)
@@ -1014,6 +1034,16 @@ impl ArchiveFsApp {
         live: Option<&LoadedData>,
         firmware_use: super::firmware_answers::FirmwareUse,
     ) -> launch_readiness_page::LaunchReadinessInput {
+        // Every page that offers Play builds its input here, on the
+        // interface thread. The game's storage is asked first (off this
+        // thread, once, the answer held by the shared storage watch): until
+        // it has answered that it is delivering the file, nothing of the
+        // game is read and no plan, so no Play, exists.
+        if let Some(focused) = self.archive_context.focused.as_deref()
+            && crate::storage_gate::source(focused) != crate::storage_gate::Source::Open
+        {
+            return launch_readiness_page::LaunchReadinessInput::EvidenceNotLoaded;
+        }
         let freshness_for =
             |path: &Path, live: Option<&LoadedData>| self.evidence_freshness_for(path, live);
         let member_path = |record: &ArchiveRecord| self.resolved_archive_member_path(record);
@@ -1036,7 +1066,32 @@ impl ArchiveFsApp {
             self.catalogued_verified_system
                 .as_ref()
                 .filter(|(hinted, _)| hinted == path)
-                .and_then(|(path, system)| system.current_for(path))
+                .and_then(|(path, system)| {
+                    // Compares the file's stamp: looked at here only on
+                    // this computer's own disks, otherwise off this thread.
+                    let system = system.clone();
+                    *crate::storage_gate::looked(
+                        "verified-system",
+                        path,
+                        crate::storage_gate::also(&system),
+                        move |path| system.current_for(path),
+                    )?
+                })
+        };
+        let verified_then_changed = |path: &Path| {
+            self.catalogued_verified_system
+                .as_ref()
+                .filter(|(hinted, _)| hinted == path)
+                .and_then(|(path, system)| {
+                    // Compares the file's stamp, as above.
+                    let system = system.clone();
+                    *crate::storage_gate::looked(
+                        "verified-then-changed",
+                        path,
+                        crate::storage_gate::also(&system),
+                        move |path| system.changed_since_verified(path),
+                    )?
+                })
         };
         let system_unknown = |path: &Path| {
             self.catalogued_row_health
@@ -1046,6 +1101,13 @@ impl ArchiveFsApp {
                     .catalogued_platform_hint
                     .as_ref()
                     .is_none_or(|(hinted, _)| hinted != path)
+        };
+        // Applies only while the file is unchanged: its stamp is looked at
+        // here only on this computer's own disks, otherwise off this thread.
+        let remembered_system = |path: &Path| {
+            *crate::storage_gate::looked("remembered-launch-system", path, 0, |path| {
+                archivefs_core::launch::remembered_launch_system::remembered_launch_system(path)
+            })?
         };
         let system_trial = |path: &Path| {
             self.launch_system_trial
@@ -1068,9 +1130,9 @@ impl ArchiveFsApp {
             platform_hint: &platform_hint,
             platform_source: &platform_source,
             verified_system: &verified_system,
+            verified_then_changed: &verified_then_changed,
             system_trial: &system_trial,
-            remembered_system:
-                &archivefs_core::launch::remembered_launch_system::remembered_launch_system,
+            remembered_system: &remembered_system,
             system_unknown: &system_unknown,
             firmware_use,
         }

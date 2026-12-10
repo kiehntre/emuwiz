@@ -97,6 +97,11 @@ pub struct RetroArchCommandSelection {
     pub platform_id: String,
     pub core_library: PathBuf,
     pub content_path: PathBuf,
+    /// When `content_path` is EmuWiz's per-launch copy of the one ROM in a
+    /// ZIP (`zip_cartridge_stage`), the library's ZIP it came from. Save
+    /// tracking identifies the game by that ZIP, as when RetroArch is given
+    /// the ZIP itself; the copy has a new path every launch.
+    pub staged_from: Option<PathBuf>,
 }
 
 /// A successful command, or the structured reasons a command was withheld.
@@ -575,6 +580,7 @@ fn flatpak_command_plan(
                 platform_id: platform_id.to_string(),
                 core_library,
                 content_path,
+                staged_from: None,
             },
         }),
         blockers: Vec::new(),
@@ -764,6 +770,7 @@ pub fn build_retroarch_command_plan_with_grants(
                 platform_id: (*platform_id).to_string(),
                 core_library,
                 content_path,
+                staged_from: None,
             },
         }),
         blockers,

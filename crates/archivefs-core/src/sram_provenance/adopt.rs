@@ -180,6 +180,17 @@ impl Claims {
             }
         };
         for origin in store.receipts()?.into_iter().flat_map(|r| r.origins) {
+            // A save that continued a confirmation since taken back is
+            // recorded for its game, but nothing tracks it: it can be
+            // confirmed again (its origin reads NeedsReview).
+            if origin.continues_adopted.is_some() && origin.state == OriginState::NeedsReview {
+                claims
+                    .games
+                    .entry(origin.artifact.path.clone())
+                    .or_default()
+                    .insert(origin.context.cartridge.sha256.clone());
+                continue;
+            }
             note(&mut claims, &origin.context, &origin.artifact);
         }
         for adopted in live(store)? {
@@ -189,7 +200,7 @@ impl Claims {
     }
     /// Why `save` cannot be confirmed for the game `sha256`, if so: another
     /// game is recorded for it, or it is tracked already.
-    fn refuses(&self, save: &Path, sha256: &str) -> Option<&'static str> {
+    pub(super) fn refuses(&self, save: &Path, sha256: &str) -> Option<&'static str> {
         if self
             .games
             .get(save)

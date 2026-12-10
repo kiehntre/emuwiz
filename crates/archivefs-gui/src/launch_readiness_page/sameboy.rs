@@ -67,7 +67,7 @@ impl Request {
         Ok(Self {
             plan: plan.clone(),
             candidate: candidate.clone(),
-            content_identity: capture(path)?,
+            content_identity: super::row_link::offered(path, capture)?,
         })
     }
 
@@ -141,6 +141,15 @@ impl Request {
     }
 }
 
+/// The game file's identity: through the shared link gate when the row
+/// involves a library link, otherwise a regular file that is not a link.
+fn content_capture(path: &Path) -> Result<CapturedFileIdentity, String> {
+    match archivefs_core::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked,
+        None => capture(path),
+    }
+}
+
 fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -154,11 +163,9 @@ fn fresh_identity(
     expected_key: &str,
     authorized_file: &CapturedFileIdentity,
 ) -> Result<(), String> {
-    let file = archivefs_core::launch::process_spawn::open_regular_file_nonblocking(path)
+    let (file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
         .map_err(|error| format!("SameBoy cartridge could not be opened safely: {error}"))?;
-    let opened =
-        CapturedFileIdentity::capture(&file.metadata().map_err(|error| error.to_string())?);
-    if opened != *authorized_file || capture(path)? != opened {
+    if opened != *authorized_file || content_capture(path)? != opened {
         return Err("SameBoy cartridge changed since launch was selected.".into());
     }
     let mut bytes = Vec::new();
@@ -166,7 +173,7 @@ fn fresh_identity(
         .read_to_end(&mut bytes)
         .map_err(|error| format!("SameBoy cartridge could not be read: {error}"))?;
     if bytes.len() as u64 > archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES
-        || capture(path)? != opened
+        || content_capture(path)? != opened
     {
         return Err("SameBoy cartridge is too large or changed during identity inspection.".into());
     }
@@ -324,6 +331,8 @@ mod tests {
 
     #[test]
     fn selected_cartridge_starts_and_reports_exit() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         for code in [0, 7] {
             let (_dir, roots, plan, candidate) = fixture(code);
             let game = candidate.content.resolved_path.as_ref().unwrap();
@@ -346,6 +355,8 @@ mod tests {
 
     #[test]
     fn changed_content_and_archive_are_refused() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let request = Request::offer(&plan, &candidate).unwrap();
         std::fs::write(
@@ -393,6 +404,8 @@ mod tests {
     /// without a warning (the builder refuses warned candidates).
     #[test]
     fn blue_status_agrees_with_whether_the_request_builder_accepts() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         use crate::gui_v2::launch_readiness_summary::{
             ReadinessFreshness, ReadinessPresentationState as State, project, route_truth,
         };
@@ -424,6 +437,8 @@ mod tests {
 
     #[test]
     fn a_ready_cartridge_reaches_the_blue_play_action_as_local_identity() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, _roots, plan, _candidate) = fixture(0);
         let GamerPlayAction::Launch(request) = blue_play_action(&plan) else {
             panic!("Blue Play must offer the SameBoy launch");
@@ -443,6 +458,42 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("not a DAT verification"))
         );
+    }
+
+    /// Review B1 of #776: on the drawing thread the row's link answer is
+    /// worked out by a worker. Until it is in, Blue's Play is told the game
+    /// is still being checked (a pending Play waits); once it is in, Play
+    /// launches, with no lasting "Checking".
+    #[test]
+    fn play_waits_for_the_row_answer_and_then_launches() {
+        let (_dir, _roots, plan, _candidate) = fixture(0);
+        let first = blue_play_action(&plan);
+        if let GamerPlayAction::BlockedTyped(blocker) = &first {
+            assert_eq!(
+                blocker.kind,
+                crate::launch_readiness_page::GamerBlockerKind::CheckingGame
+            );
+        } else {
+            assert!(matches!(first, GamerPlayAction::Launch(_)));
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let request = loop {
+            match blue_play_action(&plan) {
+                GamerPlayAction::Launch(request) => break request,
+                GamerPlayAction::BlockedTyped(blocker) => {
+                    assert_eq!(
+                        blocker.kind,
+                        crate::launch_readiness_page::GamerBlockerKind::CheckingGame
+                    );
+                    assert!(std::time::Instant::now() < until, "Play stayed on Checking");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        assert!(matches!(
+            *request,
+            TypedLaunchRequest::Standalone(StandaloneLaunchRequest::SameBoy(_))
+        ));
     }
 
     #[test]
@@ -468,6 +519,8 @@ mod tests {
 
     #[test]
     fn same_size_replacement_after_play_became_ready_is_refused_and_relaunch_works() {
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
         let (_dir, roots, plan, candidate) = fixture(0);
         let path = candidate.content.resolved_path.clone().unwrap();
         let request = Request::offer(&plan, &candidate).unwrap();

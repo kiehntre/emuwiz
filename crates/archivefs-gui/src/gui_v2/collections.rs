@@ -260,10 +260,41 @@ struct Answer {
     /// `None`: the saved collections could not be read at all.
     saved: Option<Vec<GameCollection>>,
     error: Option<String>,
+    /// Whether the change asked for is saved whole or not at all.
+    whole: bool,
     created: Option<i64>,
     /// After a load: whether automatic updates for renamed games were paused
     /// because a rename record could not be trusted. `None`: not checked.
     journal_paused: Option<bool>,
+}
+
+impl Change {
+    /// Whether `apply` saves this change in one step. Removing a game and
+    /// creating a collection with a game in it each take more than one.
+    fn saved_whole(&self) -> bool {
+        match self {
+            Change::Add { .. }
+            | Change::Rename { .. }
+            | Change::Delete { .. }
+            | Change::Confirm(_) => true,
+            Change::Remove { .. } => false,
+            Change::Create { game, .. } => game.is_none(),
+        }
+    }
+}
+
+/// What is shown when a change could not be saved, with the database's own
+/// words when the plain message replaces them.
+fn not_saved(error: &str, whole: bool) -> (String, Option<String>) {
+    let saved = if whole {
+        crate::library_busy::Saved::Nothing
+    } else {
+        crate::library_busy::Saved::Earlier
+    };
+    match crate::library_busy::plain(error, saved) {
+        Some(plain) => (plain, Some(error.to_string())),
+        None => (format!("That change was not saved: {error}"), None),
+    }
 }
 
 fn apply(path: &Path, change: Change) -> Result<Option<i64>, String> {
@@ -331,15 +362,19 @@ fn save_journalled_moves(path: &Path) -> Option<bool> {
 
 fn answer(path: &Path, job: Job) -> Answer {
     let mut journal_paused = None;
+    let mut whole = true;
     let (error, created) = match job {
         Job::Reload => {
             journal_paused = save_journalled_moves(path);
             (None, None)
         }
-        Job::Change(change) => match apply(path, change) {
-            Ok(created) => (None, created),
-            Err(error) => (Some(error), None),
-        },
+        Job::Change(change) => {
+            whole = change.saved_whole();
+            match apply(path, change) {
+                Ok(created) => (None, created),
+                Err(error) => (Some(error), None),
+            }
+        }
     };
     let saved = if path.exists() {
         Database::open_read_only(path)
@@ -351,6 +386,7 @@ fn answer(path: &Path, job: Job) -> Answer {
     Answer {
         saved,
         error,
+        whole,
         created,
         journal_paused,
     }
@@ -412,6 +448,8 @@ pub(super) struct State {
     /// Confirmed moves sent and not yet read back; a removal must follow them.
     reanchoring: Vec<CollectionReanchor>,
     message: Option<String>,
+    /// The database's own words behind a plain `message`.
+    details: Option<String>,
     /// Automatic updates for renamed games are paused: a rename record could
     /// not be trusted. Shown as a note; nothing else changes.
     journal_paused: bool,
@@ -495,7 +533,9 @@ impl State {
             };
             self.pending = self.pending.saturating_sub(1);
             if let Some(error) = &answer.error {
-                self.message = Some(format!("That change was not saved: {error}"));
+                let (message, details) = not_saved(error, answer.whole);
+                self.message = Some(message);
+                self.details = details;
             }
             if let Some(paused) = answer.journal_paused {
                 self.journal_paused = paused;
@@ -663,6 +703,11 @@ impl App {
             return;
         };
         ui.colored_label(ui.visuals().error_fg_color, message);
+        if crate::library_busy::is_plain(message)
+            && let Some(details) = &self.collections.details
+        {
+            ui.weak(format!("Details: {details}"));
+        }
         if !self.collections.ready() && ui.small_button("Try again").clicked() {
             self.collections.message = None;
             self.collections.send(Job::Reload);
@@ -682,12 +727,16 @@ impl App {
     }
 
     /// Which games the page lists, and the tools for that collection.
-    pub(super) fn browse_play_scope_bar(&mut self, ui: &mut egui::Ui) {
-        self.collection_message(ui);
-        self.collection_journal_note(ui);
+    /// `with_view` puts the View choices (All Games, One per Game, ...) on this
+    /// row, so the grid keeps a line of height.
+    pub(super) fn browse_play_scope_bar(&mut self, ui: &mut egui::Ui, with_view: bool) {
         if !self.collections.ready() {
+            if with_view {
+                self.one_per_game_bar(ui);
+            }
             return;
         }
+        let view_before = self.one_per_game.view;
         let mut chosen = None;
         let mut dialog = None;
         let scope = self.collections.scope;
@@ -781,7 +830,12 @@ impl App {
                 self.collections.sort = sort;
                 self.preferences_dirty = Some(std::time::Instant::now());
             }
+            if with_view {
+                ui.separator();
+                self.one_per_game_controls(ui);
+            }
         });
+        self.one_per_game_view_changed(view_before);
         if let Some(scope) = chosen {
             self.choose_scope(scope);
         }

@@ -7,6 +7,7 @@ use super::{App, Route, Section, backend::Command, library::SharedLibrary};
 use crate::media_sets_page::{ordinal_label, record_from_catalogue};
 use crate::ui::theme;
 use archivefs_core::media_set::MediaFamily;
+use archivefs_core::media_set::player_confirmed;
 use archivefs_core::media_set::{
     ConflictKind, MediaSet, MediaSetState, OrdinalUnit, SwapSemantics, TransitionKind, index_media,
     media_swap_plan, resolve_index,
@@ -50,7 +51,9 @@ impl Bucket {
             Self::CantTell => {
                 "Nothing in the files confirms these belong together or that the set is complete. Where only file names suggest it, that is said below."
             }
-            Self::Ready => "Every expected disc was found, in order, with trustworthy evidence.",
+            Self::Ready => {
+                "Every expected disc was found, in order, verified by a catalogue or confirmed by you."
+            }
         }
     }
     fn needs_attention(self) -> bool {
@@ -86,6 +89,12 @@ pub(super) struct SetView {
     /// Catalogue id of the lowest-ordinal member, for "Open game details".
     pub game_id: Option<i64>,
     pub search: String,
+    /// The order is the player's own confirmation, never a verified one.
+    pub confirmed: bool,
+    /// The player may confirm this set's discs as one game.
+    pub can_confirm: bool,
+    /// One file per disc, in the set's order.
+    pub ordered_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -153,7 +162,14 @@ fn is_multi(set: &MediaSet) -> bool {
 }
 
 fn title_of(set: &MediaSet) -> String {
-    if set.identity.key.namespace == "provisional-title" {
+    if player_confirmed::is_player_confirmed_set(set) {
+        return player_confirmed::player_confirmed_title(set);
+    }
+    // A catalogue-ordered set's namespace is its catalogue's identity, which
+    // is shown under Details, not in the title.
+    if set.identity.key.namespace == "provisional-title"
+        || archivefs_core::media_set::dat_disc_order::is_dat_disc_order_set(set)
+    {
         set.identity.key.value.clone()
     } else {
         format!("{}:{}", set.identity.key.namespace, set.identity.key.value)
@@ -163,8 +179,12 @@ fn title_of(set: &MediaSet) -> String {
 /// Pure projection of one engine set. Never upgrades the engine's judgement.
 pub(super) fn view_of(set: &MediaSet, ids: &HashMap<PathBuf, i64>) -> SetView {
     let verified = set.identity.verified;
-    let filename_only = !verified && set.identity.provenance.iter().all(|p| !p.trusted());
+    // A player-confirmed set is ready to play, and is never called verified.
+    let confirmed = player_confirmed::player_confirmed_launchable(set);
+    let filename_only =
+        !confirmed && !verified && set.identity.provenance.iter().all(|p| !p.trusted());
     let bucket = match set.state {
+        _ if confirmed => Bucket::Ready,
         MediaSetState::ConflictingSet => Bucket::Conflicting,
         MediaSetState::CompleteSet if verified => Bucket::Ready,
         MediaSetState::IncompleteSet => Bucket::MissingDisc,
@@ -194,6 +214,12 @@ pub(super) fn view_of(set: &MediaSet, ids: &HashMap<PathBuf, i64>) -> SetView {
         None => Vec::new(),
     };
     let completeness = match (&set.expected_count, set.state) {
+        _ if confirmed => format!(
+            "{} {}s in the order you confirmed. {}: no catalogue verified this.",
+            set.members.len(),
+            name.to_lowercase(),
+            player_confirmed::PLAYER_CONFIRMED_LABEL
+        ),
         (_, MediaSetState::ConflictingSet) => {
             "The evidence contradicts itself, so completeness can't be judged.".to_string()
         }
@@ -265,6 +291,21 @@ pub(super) fn view_of(set: &MediaSet, ids: &HashMap<PathBuf, i64>) -> SetView {
         // The raw engine vocabulary stays available under Details.
         why.push(text);
     }
+    let mut in_order: Vec<_> = set.members.iter().collect();
+    in_order.sort_by_key(|m| m.ordinal.as_ref().map_or(u16::MAX, |o| o.number));
+    let ordered_paths: Vec<PathBuf> = in_order
+        .iter()
+        .filter_map(|m| {
+            m.representations
+                .iter()
+                .find(|r| r.record.source.archive_member.is_none())
+                .map(|r| r.record.source.path.clone())
+        })
+        .collect();
+    let can_confirm = !confirmed
+        && bucket != Bucket::Ready
+        && (2..=player_confirmed::MAX_CONFIRMED_DISCS).contains(&set.members.len())
+        && ordered_paths.len() == set.members.len();
     let mut members: Vec<MemberView> = set
         .members
         .iter()
@@ -310,7 +351,11 @@ pub(super) fn view_of(set: &MediaSet, ids: &HashMap<PathBuf, i64>) -> SetView {
         },
         family: set.family,
         engine_state: set.state,
-        state: state_name(set.state),
+        state: if confirmed {
+            player_confirmed::PLAYER_CONFIRMED_LABEL
+        } else {
+            state_name(set.state)
+        },
         bucket,
         filename_only,
         completeness,
@@ -323,6 +368,9 @@ pub(super) fn view_of(set: &MediaSet, ids: &HashMap<PathBuf, i64>) -> SetView {
         disc_order,
         game_id,
         search,
+        confirmed,
+        can_confirm,
+        ordered_paths,
     }
 }
 
@@ -361,14 +409,24 @@ fn swap_lines(plan: &archivefs_core::media_set::MediaSwapPlan) -> Vec<String> {
 }
 
 /// Pure, testable analysis over catalogue rows (what the worker runs).
+/// `saved` are the saved sets that still count: their files are shown as
+/// those sets, and only the remaining files are grouped from their names.
 pub(super) fn analyse_rows(
     rows: &[(PathBuf, i64, archivefs_core::PersistedArchive)],
+    saved: &[MediaSet],
     key: usize,
 ) -> MediaSetReview {
     let ids: HashMap<PathBuf, i64> = rows.iter().map(|(p, id, _)| (p.clone(), *id)).collect();
+    let covered: BTreeSet<&std::path::Path> = saved
+        .iter()
+        .flat_map(|set| &set.members)
+        .flat_map(|member| &member.representations)
+        .map(|representation| representation.record.source.path.as_path())
+        .collect();
     let records = rows
         .iter()
         .filter(|(_, _, a)| a.last_verified_missing_at.is_none())
+        .filter(|(path, _, _)| !covered.contains(path.as_path()))
         .filter_map(|(_, _, a)| record_from_catalogue(a))
         .collect();
     let report = resolve_index(index_media(records));
@@ -376,7 +434,7 @@ pub(super) fn analyse_rows(
         key,
         ..Default::default()
     };
-    for set in &report.sets {
+    for set in saved.iter().chain(&report.sets) {
         if is_multi(set) {
             review.sets.push(view_of(set, &ids));
         } else {
@@ -392,7 +450,11 @@ pub(super) fn analyse_rows(
 }
 
 pub(super) fn analyse(library: &SharedLibrary, key: usize) -> MediaSetReview {
-    let rows: Vec<_> = library
+    analyse_rows(&rows_of(library), &library.saved_media_sets, key)
+}
+
+fn rows_of(library: &SharedLibrary) -> Vec<(PathBuf, i64, archivefs_core::PersistedArchive)> {
+    library
         .games
         .iter()
         .map(|g| {
@@ -402,8 +464,145 @@ pub(super) fn analyse(library: &SharedLibrary, key: usize) -> MediaSetReview {
                 g.archive.clone(),
             )
         })
+        .collect()
+}
+
+/// What Blue shows after its own library load of `database`, for tests
+/// elsewhere that own a real catalogue.
+#[cfg(test)]
+pub(crate) struct ShownAfterLoad {
+    /// Each multi-disc set: (title, state, grouped from file names only,
+    /// member paths in order).
+    pub(crate) sets: Vec<(String, &'static str, bool, Vec<String>)>,
+    /// Each game's "Discs" line in Game details.
+    pub(crate) details: Vec<(PathBuf, Option<String>)>,
+    /// How many sets the same files give when grouped from their names
+    /// alone, as before saved sets were read.
+    pub(crate) from_names_alone: usize,
+    /// Why the player's confirmed orders are unavailable, if they are.
+    pub(crate) confirmed_orders_problem: Option<String>,
+}
+
+#[cfg(test)]
+fn library_of(
+    database: &std::path::Path,
+    catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> SharedLibrary {
+    Arc::new(super::backend::load_library_with_catalogues(database, catalogues).unwrap())
+}
+
+/// What a launch is told about `content` when Blue has just started: its own
+/// library, loaded from the database as at start-up, has been shown, and no
+/// scan or other action has loaded a library snapshot for the launch side.
+#[cfg(test)]
+pub(crate) fn launch_context_after_blue_start(
+    database: &std::path::Path,
+    catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+    content: &std::path::Path,
+) -> Option<crate::multidisc_launch_view::MultiDiscLaunchContext> {
+    // What `App::library_loaded` hands over, then the lookup every launch
+    // route makes, with no snapshot loaded.
+    library_of(database, catalogues).publish_launch_media();
+    crate::multidisc_launch_view::launch_context(None, 0, content)
+}
+
+#[cfg(test)]
+pub(crate) fn shown_after_library_load(
+    database: &std::path::Path,
+    catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> ShownAfterLoad {
+    let library = library_of(database, catalogues);
+    let sets = analyse(&library, 0)
+        .sets
+        .into_iter()
+        .map(|set| {
+            let paths = set
+                .ordered_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            (set.title, set.state, set.filename_only, paths)
+        })
         .collect();
-    analyse_rows(&rows, key)
+    let details = library
+        .games
+        .iter()
+        .map(|game| {
+            let mut state = super::game_detail_facts::State::default();
+            let found = state
+                .should_look_up(game, &library)
+                .then(|| super::game_detail_facts::look_up(&library, game.archive.id))
+                .flatten()
+                .map(|found| found.guidance.headline);
+            (game.archive.absolute_path.clone(), found)
+        })
+        .collect();
+    ShownAfterLoad {
+        sets,
+        details,
+        from_names_alone: analyse_rows(&rows_of(&library), &[], 0).sets.len(),
+        confirmed_orders_problem: library.confirmed_orders_problem.clone(),
+    }
+}
+
+/// The player's steps on the Multi-disc page, without the window: put
+/// `discs` into a new order (as "Group discs myself" or "Confirm disc order"
+/// does), then Confirm. Returns what the page would say.
+#[cfg(test)]
+pub(crate) fn confirm_as_the_page_does(
+    database: &std::path::Path,
+    catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+    discs: &[PathBuf],
+) -> Result<String, String> {
+    let library = library_of(database, catalogues);
+    if let Some(problem) = &library.confirmed_orders_problem {
+        // The page keeps Confirm disabled and shows this instead.
+        return Err(problem.clone());
+    }
+    let mut draft = ConfirmDraft::of_paths(&library, discs);
+    draft.refresh_found(&library);
+    if let Some(taken) = draft
+        .found
+        .iter()
+        .find(|candidate| discs.contains(&candidate.disc.path))
+        .and_then(|candidate| candidate.taken)
+    {
+        // The picker offers no Add for such a file.
+        return Err(taken.to_string());
+    }
+    let records = draft.records(&library)?;
+    let paths: Vec<PathBuf> = draft.discs.iter().map(|disc| disc.path.clone()).collect();
+    confirm_disc_order(database, &paths, &records)
+}
+
+/// The picker's rows for the system of the game at `like`: (path, why it
+/// cannot be added).
+#[cfg(test)]
+pub(crate) fn picker_rows(
+    database: &std::path::Path,
+    catalogues: &HashMap<String, archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+    like: &std::path::Path,
+) -> Vec<(PathBuf, Option<&'static str>)> {
+    let library = library_of(database, catalogues);
+    let mut draft = ConfirmDraft {
+        platform: ConfirmDraft::of_paths(&library, &[like.to_path_buf()]).platform,
+        ..Default::default()
+    };
+    draft.refresh_found(&library);
+    draft
+        .found
+        .into_iter()
+        .map(|candidate| (candidate.disc.path, candidate.taken))
+        .collect()
+}
+
+/// The page's Remove confirmation, without the window.
+#[cfg(test)]
+pub(crate) fn remove_as_the_page_does(
+    database: &std::path::Path,
+    discs: &[PathBuf],
+) -> Result<String, String> {
+    remove_disc_order(database, discs)
 }
 
 pub(super) fn headline(review: &MediaSetReview) -> String {
@@ -446,6 +645,226 @@ pub(super) struct MultiDiscState {
     pub chip: Chip,
     pub query: String,
     pub show_all: BTreeSet<Bucket>,
+    /// The disc order the player is putting together, if any.
+    pub draft: Option<ConfirmDraft>,
+    /// The Confirm or Remove confirmation being saved in the background.
+    pub change_job: Option<u64>,
+    /// What the last Confirm or Remove confirmation did (success, words).
+    pub change_message: Option<(bool, String)>,
+    /// A saved change still has to be read back into the library.
+    pub reload_pending: bool,
+}
+
+/// One disc the player put into the order being confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DraftDisc {
+    pub game: i64,
+    pub title: String,
+    pub path: PathBuf,
+}
+
+/// One game the player could add: `taken` says why it cannot be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DraftCandidate {
+    pub disc: DraftDisc,
+    pub taken: Option<&'static str>,
+}
+
+/// "These files are discs 1..N of one game, in this order", while the player
+/// is still choosing. Nothing is saved until Confirm.
+#[derive(Default)]
+pub(super) struct ConfirmDraft {
+    /// The one system every disc comes from. Empty until chosen.
+    pub platform: String,
+    pub discs: Vec<DraftDisc>,
+    pub query: String,
+    pub found: Vec<DraftCandidate>,
+    pub more: bool,
+    found_for: Option<(String, String, usize)>,
+}
+
+/// How many games the picker lists at once.
+const PICKER_ROWS: usize = 60;
+/// How many picker rows always stay visible, however many discs are chosen.
+pub(super) const PICKER_MIN_ROWS: f32 = 6.0;
+
+pub(super) const CONFIRM_EXPLANATION: &str = "You are telling EmuWiz that these files are the discs of one game, in this order. The game is then shown as \"Confirmed by you\": your word, not a catalogue check. Play gives the emulator these discs as a playlist, so you can change discs while playing. No file is changed, moved or renamed. If a file is later replaced or changed, EmuWiz asks you to confirm again.";
+pub(super) const CONFIRM_UNDO: &str =
+    "You can undo this at any time: find the game on this page and choose Remove confirmation.";
+pub(super) const TAKEN_VERIFIED: &str = "already in a catalogue-verified set";
+pub(super) const TAKEN_CONFIRMED: &str =
+    "already in a set confirmed by you (remove that confirmation first)";
+
+/// Why `path` cannot go into a new confirmation, if it is already in a
+/// verified set or in one the player confirmed.
+fn taken_by(library: &SharedLibrary, path: &std::path::Path) -> Option<&'static str> {
+    library
+        .saved_media_sets
+        .iter()
+        .find(|set| {
+            set.members
+                .iter()
+                .flat_map(|member| &member.representations)
+                .any(|representation| representation.record.source.path == path)
+        })
+        .map(|set| {
+            if player_confirmed::is_player_confirmed_set(set) {
+                TAKEN_CONFIRMED
+            } else {
+                TAKEN_VERIFIED
+            }
+        })
+}
+
+impl ConfirmDraft {
+    /// A draft holding the library's own entries for `paths`, in that order.
+    pub(super) fn of_paths(library: &SharedLibrary, paths: &[PathBuf]) -> Self {
+        let mut draft = Self::default();
+        for path in paths {
+            if let Some(game) = library
+                .games
+                .iter()
+                .find(|game| game.archive.absolute_path == *path)
+            {
+                if draft.platform.is_empty() {
+                    draft.platform = game.platform.clone();
+                }
+                draft.discs.push(DraftDisc {
+                    game: game.archive.id,
+                    title: game.title.clone(),
+                    path: path.clone(),
+                });
+            }
+        }
+        draft
+    }
+
+    /// The games of the chosen system that are disc, disk or tape images and
+    /// match the search, for the picker. Recomputed only when the system, the
+    /// search or the library changed. Reads the loaded library only.
+    pub(super) fn refresh_found(&mut self, library: &SharedLibrary) {
+        let key = (
+            self.platform.clone(),
+            self.query.trim().to_lowercase(),
+            Arc::as_ptr(library) as usize,
+        );
+        if self.found_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.found.clear();
+        self.more = false;
+        let games = library
+            .by_platform
+            .get(&self.platform)
+            .into_iter()
+            .flatten()
+            .filter_map(|index| library.games.get(*index));
+        for game in games {
+            if game.archive.last_verified_missing_at.is_some()
+                || !(key.1.is_empty() || game.title.to_lowercase().contains(&key.1))
+                || record_from_catalogue(&game.archive).is_none()
+            {
+                continue;
+            }
+            if self.found.len() == PICKER_ROWS {
+                self.more = true;
+                break;
+            }
+            self.found.push(DraftCandidate {
+                taken: taken_by(library, &game.archive.absolute_path),
+                disc: DraftDisc {
+                    game: game.archive.id,
+                    title: game.title.clone(),
+                    path: game.archive.absolute_path.clone(),
+                },
+            });
+        }
+        self.found_for = Some(key);
+    }
+
+    /// What the dialog says plainly before Confirm; the player may go on.
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let names: Vec<String> = self
+            .discs
+            .iter()
+            .filter_map(|disc| disc.path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .collect();
+        player_confirmed::confirm_warnings(&names, None)
+    }
+
+    /// The library's own description of each chosen disc, in order: `Err`
+    /// with the plain reason when they are not discs of one system.
+    pub(super) fn records(
+        &self,
+        library: &SharedLibrary,
+    ) -> Result<Vec<archivefs_core::media_set::MediaRecord>, String> {
+        if self.discs.len() < 2 {
+            return Err("Choose at least two discs.".into());
+        }
+        let records = self
+            .discs
+            .iter()
+            .map(|disc| {
+                library
+                    .game(disc.game)
+                    .filter(|game| game.archive.absolute_path == disc.path)
+                    .and_then(|game| record_from_catalogue(&game.archive))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("One of these files is no longer in your library. Start again.")?;
+        let first = &records[0];
+        if first.platform.is_none()
+            || records
+                .iter()
+                .any(|record| record.platform != first.platform || record.family != first.family)
+        {
+            return Err(
+                "These files are not all discs of one system, so they cannot be one game.".into(),
+            );
+        }
+        Ok(records)
+    }
+}
+
+/// Saves the player's confirmation. Runs on the background worker: it reads
+/// the files' facts and writes the confirmations file. Returns what to say.
+pub(super) fn confirm_disc_order(
+    database: &std::path::Path,
+    discs: &[PathBuf],
+    records: &[archivefs_core::media_set::MediaRecord],
+) -> Result<String, String> {
+    let order = player_confirmed::PlayerConfirmedOrder::capture(discs)?;
+    if player_confirmed::player_confirmed_set(&order, records).is_none() {
+        return Err(
+            "These files are not all discs of one system, so they were not saved as one game."
+                .into(),
+        );
+    }
+    player_confirmed::PlayerConfirmedStore::beside_database(database).confirm(order)?;
+    Ok(format!(
+        "{} discs are now one game, confirmed by you. No file was changed. Remove confirmation undoes this.",
+        discs.len()
+    ))
+}
+
+/// Removes the confirmation naming `discs`: the undo of Confirm. Runs on the
+/// background worker.
+pub(super) fn remove_disc_order(
+    database: &std::path::Path,
+    discs: &[PathBuf],
+) -> Result<String, String> {
+    if player_confirmed::PlayerConfirmedStore::beside_database(database).remove(discs)? {
+        Ok("The confirmation was removed. No file was changed.".into())
+    } else {
+        Ok("There was no confirmation to remove. Nothing was changed.".into())
+    }
+}
+
+/// What a click on one listed set asks for.
+enum SetAction {
+    Confirm(Vec<PathBuf>),
+    Remove(Vec<PathBuf>),
 }
 
 impl MultiDiscState {
@@ -509,6 +928,233 @@ impl App {
         self.multi.failed = true;
     }
 
+    /// Reads a saved Confirm or Remove confirmation back into the library,
+    /// here and in the embedded launch side, as soon as no load is running.
+    pub(super) fn reload_after_disc_order_change(&mut self, context: &egui::Context) {
+        if !self.multi.reload_pending || self.load_job.is_some() {
+            return;
+        }
+        self.multi.reload_pending = false;
+        self.load(false);
+        if let Some(native) = &mut self.native_workflows {
+            native.refresh_after_discovery_undo(context.clone());
+        }
+    }
+
+    fn start_disc_order_change(&mut self, title: &str, command: Command) {
+        if self.multi.change_job.is_some() {
+            return;
+        }
+        let id = self
+            .activity
+            .queue(title, Route::Section(Section::MultiDisc), false);
+        self.multi.change_message = None;
+        if self.send(id, command) {
+            self.multi.change_job = Some(id);
+        }
+    }
+
+    pub(super) fn disc_order_changed(&mut self, id: u64, message: String, context: &egui::Context) {
+        if self.multi.change_job != Some(id) {
+            return;
+        }
+        self.multi.change_job = None;
+        self.multi.draft = None;
+        self.activity.finish(id, message.clone(), None);
+        self.multi.change_message = Some((true, message));
+        self.multi.reload_pending = true;
+        self.reload_after_disc_order_change(context);
+    }
+
+    pub(super) fn disc_order_failed(&mut self, id: u64, error: &str) {
+        if self.multi.change_job != Some(id) {
+            return;
+        }
+        self.multi.change_job = None;
+        self.multi.change_message = Some((false, format!("Nothing was saved. {error}")));
+    }
+
+    /// The disc order being put together: its discs, the picker and Confirm.
+    pub(super) fn confirm_draft_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(mut draft) = self.multi.draft.take() else {
+            return;
+        };
+        let library = self.library.clone();
+        let busy = self.multi.change_job.is_some();
+        let mut keep = true;
+        let mut confirm = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.heading("Confirm disc order");
+            ui.label(CONFIRM_EXPLANATION);
+            if let Some(problem) = &library.confirmed_orders_problem {
+                ui.colored_label(theme::danger(ui), problem);
+            }
+            if draft.discs.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("System");
+                    egui::ComboBox::from_id_salt("confirm_disc_order_system")
+                        .selected_text(if draft.platform.is_empty() {
+                            "Choose a system"
+                        } else {
+                            draft.platform.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for platform in library.platforms.keys() {
+                                if ui
+                                    .selectable_label(draft.platform == *platform, platform)
+                                    .clicked()
+                                {
+                                    draft.platform = platform.clone();
+                                }
+                            }
+                        });
+                });
+            } else {
+                ui.label(format!(
+                    "System: {} (every disc of one game comes from one system)",
+                    draft.platform
+                ));
+            }
+            for warning in draft.warnings() {
+                ui.colored_label(
+                    theme::warning(ui),
+                    format!("{warning} You can still confirm if you know they belong together."),
+                );
+            }
+            // (from, to) of a move; `to` of the list's length takes out.
+            let mut change: Option<(usize, usize)> = None;
+            let count = draft.discs.len();
+            for (index, disc) in draft.discs.iter().enumerate() {
+                ui.push_id(("confirm_disc", index), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("Disc {}", index + 1)).strong());
+                        ui.label(&disc.title);
+                        if ui
+                            .add_enabled(index > 0, egui::Button::new("Move up"))
+                            .clicked()
+                        {
+                            change = Some((index, index - 1));
+                        }
+                        if ui
+                            .add_enabled(index + 1 < count, egui::Button::new("Move down"))
+                            .clicked()
+                        {
+                            change = Some((index, index + 1));
+                        }
+                        if ui.button("Take out").clicked() {
+                            change = Some((index, count));
+                        }
+                    });
+                    ui.small(disc.path.display().to_string());
+                });
+            }
+            match change {
+                Some((from, to)) if to == count => {
+                    draft.discs.remove(from);
+                }
+                Some((from, to)) => draft.discs.swap(from, to),
+                None => {}
+            }
+            if !draft.platform.is_empty() {
+                ui.separator();
+                ui.label(format!("Add a disc from your {} games", draft.platform));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Search");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.query)
+                            .desired_width(220.0)
+                            .hint_text("part of the name"),
+                    );
+                });
+                draft.refresh_found(&library);
+                let mut add: Option<DraftDisc> = None;
+                let full = draft.discs.len() >= player_confirmed::MAX_CONFIRMED_DISCS;
+                // Never squeezed by the discs chosen above it: at least
+                // PICKER_MIN_ROWS rows stay visible (the page scrolls instead).
+                let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                let shown = PICKER_MIN_ROWS * row;
+                egui::ScrollArea::vertical()
+                    .id_salt("confirm_disc_picker")
+                    .min_scrolled_height(shown)
+                    .max_height(shown.max(220.0))
+                    .show(ui, |ui| {
+                        for candidate in &draft.found {
+                            let chosen = draft
+                                .discs
+                                .iter()
+                                .any(|disc| disc.path == candidate.disc.path);
+                            ui.push_id(("confirm_disc_candidate", candidate.disc.game), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(taken) = candidate.taken {
+                                        ui.add_enabled(false, egui::Button::new("Add"));
+                                        ui.label(&candidate.disc.title);
+                                        ui.small(taken);
+                                    } else if chosen {
+                                        ui.add_enabled(false, egui::Button::new("Added"));
+                                        ui.label(&candidate.disc.title);
+                                    } else {
+                                        if ui.add_enabled(!full, egui::Button::new("Add")).clicked()
+                                        {
+                                            add = Some(candidate.disc.clone());
+                                        }
+                                        ui.label(&candidate.disc.title);
+                                    }
+                                });
+                            });
+                        }
+                        if draft.found.is_empty() {
+                            ui.small("No disc, disk or tape image of this system matches.");
+                        }
+                        if draft.more {
+                            ui.small("More games match. Type more of the name to narrow the list.");
+                        }
+                    });
+                if let Some(disc) = add {
+                    draft.discs.push(disc);
+                }
+            }
+            ui.separator();
+            ui.small(CONFIRM_UNDO);
+            ui.horizontal_wrapped(|ui| {
+                let ready =
+                    draft.discs.len() >= 2 && !busy && library.confirmed_orders_problem.is_none();
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(format!(
+                            "Confirm these {} discs in this order",
+                            draft.discs.len()
+                        )),
+                    )
+                    .clicked()
+                {
+                    confirm = true;
+                }
+                if busy {
+                    ui.spinner();
+                }
+                if ui.button("Cancel").clicked() {
+                    keep = false;
+                }
+            });
+        });
+        if confirm {
+            match draft.records(&library) {
+                Ok(records) => {
+                    let discs = draft.discs.iter().map(|disc| disc.path.clone()).collect();
+                    self.start_disc_order_change(
+                        "Saving your confirmed disc order",
+                        Command::ConfirmDiscOrder { discs, records },
+                    );
+                }
+                Err(reason) => self.multi.change_message = Some((false, reason)),
+            }
+        }
+        if keep {
+            self.multi.draft = Some(draft);
+        }
+    }
+
     pub(super) fn multi_disc_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Are my multi-disc games complete?");
         if self.library.games.is_empty() {
@@ -530,7 +1176,7 @@ impl App {
             });
         }
         let stale = self.ensure_media_sets_review();
-        ui.label("Read from your catalogue; no files were opened or changed. EmuWiz does not swap discs, build playlists or launch games from this page.");
+        ui.label("Shown from your catalogue: no files were opened or changed. For a verified set, or one you confirmed, Play gives the emulator every disc.");
         if ui
             .link("Media Sets: every set by engine state, including Floppy and Tape ›")
             .clicked()
@@ -546,6 +1192,25 @@ impl App {
                 self.start_media_sets_review();
             }
         });
+        if let Some((ok, message)) = &self.multi.change_message {
+            let colour = if *ok {
+                theme::success(ui)
+            } else {
+                theme::danger(ui)
+            };
+            ui.colored_label(colour, message);
+        }
+        if self.multi.draft.is_some() {
+            self.confirm_draft_panel(ui);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Group discs myself…").clicked() {
+                    self.multi.change_message = None;
+                    self.multi.draft = Some(ConfirmDraft::default());
+                }
+                ui.small("For a game EmuWiz did not recognise as a set: pick its discs from one system and put them in order.");
+            });
+        }
         let Some(review) = self.multi.review.clone() else {
             return;
         };
@@ -586,6 +1251,8 @@ impl App {
         let query = self.multi.query.trim().to_lowercase();
         let chip = self.multi.chip;
         let mut go: Option<Route> = None;
+        let mut action: Option<SetAction> = None;
+        let changing = self.multi.change_job.is_some() || self.multi.draft.is_some();
         for bucket in Bucket::ALL {
             let visible: Vec<&SetView> = review
                 .sets
@@ -611,7 +1278,7 @@ impl App {
                 ui.label(bucket.meaning());
                 let take = if all { visible.len() } else { SHOWN_PER_GROUP };
                 for set in visible.iter().take(take) {
-                    show_set(ui, set, &mut go);
+                    show_set(ui, set, &mut go, &mut action, changing);
                 }
                 if visible.len() > take
                     && ui
@@ -625,10 +1292,27 @@ impl App {
         if let Some(route) = go {
             self.go(route);
         }
+        match action {
+            Some(SetAction::Confirm(paths)) => {
+                self.multi.change_message = None;
+                self.multi.draft = Some(ConfirmDraft::of_paths(&self.library, &paths));
+            }
+            Some(SetAction::Remove(discs)) => self.start_disc_order_change(
+                "Removing your confirmed disc order",
+                Command::RemoveDiscOrder { discs },
+            ),
+            None => {}
+        }
     }
 }
 
-fn show_set(ui: &mut egui::Ui, set: &SetView, go: &mut Option<Route>) {
+fn show_set(
+    ui: &mut egui::Ui,
+    set: &SetView,
+    go: &mut Option<Route>,
+    action: &mut Option<SetAction>,
+    changing: bool,
+) {
     ui.push_id(&set.title, |ui| {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -638,6 +1322,9 @@ fn show_set(ui: &mut egui::Ui, set: &SetView, go: &mut Option<Route>) {
             ui.label(&set.completeness);
             if set.filename_only {
                 ui.small("Only the file names suggest these belong together; nothing in the files confirms it.");
+            }
+            if set.can_confirm {
+                ui.small("If you know these are the discs of one game, you can confirm their order yourself and play with disc changes.");
             }
             if !set.present.is_empty() {
                 ui.small(format!("Found: {}", set.present.join(" · ")));
@@ -662,7 +1349,7 @@ fn show_set(ui: &mut egui::Ui, set: &SetView, go: &mut Option<Route>) {
             });
             if !set.swap.is_empty() {
                 ui.collapsing(format!("Disc swap order — {}", set.title), |ui| {
-                    ui.small("Inspection only — EmuWiz does not swap discs or build playlists here.");
+                    ui.small("A verified set, or one you confirmed, plays as one game with the discs in this order. Change discs in the emulator.");
                     for line in &set.swap {
                         ui.small(line);
                     }
@@ -681,6 +1368,21 @@ fn show_set(ui: &mut egui::Ui, set: &SetView, go: &mut Option<Route>) {
                 }
                 if set.bucket == Bucket::Conflicting && ui.button("Review in Duplicates").clicked() {
                     *go = Some(Route::Section(Section::Duplicates));
+                }
+                if set.can_confirm
+                    && ui
+                        .add_enabled(!changing, egui::Button::new("Confirm disc order…"))
+                        .clicked()
+                {
+                    *action = Some(SetAction::Confirm(set.ordered_paths.clone()));
+                }
+                if set.confirmed
+                    && ui
+                        .add_enabled(!changing, egui::Button::new("Remove confirmation"))
+                        .on_hover_text("Undoes your confirmation. No file is changed.")
+                        .clicked()
+                {
+                    *action = Some(SetAction::Remove(set.ordered_paths.clone()));
                 }
             });
         });

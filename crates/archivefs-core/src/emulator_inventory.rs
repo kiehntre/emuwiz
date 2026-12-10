@@ -34,6 +34,7 @@ pub enum InventoryEmulator {
     Xemu,
     ShadPs4,
     Flycast,
+    Stella,
 }
 
 impl InventoryEmulator {
@@ -48,6 +49,7 @@ impl InventoryEmulator {
             Self::Xemu => "xemu",
             Self::ShadPs4 => "shadPS4",
             Self::Flycast => "Flycast",
+            Self::Stella => "Stella",
         }
     }
 
@@ -63,6 +65,8 @@ impl InventoryEmulator {
             Self::Xemu => &["xemu"],
             Self::ShadPs4 => &["shadps4", "shadPS4"],
             Self::Flycast => &["flycast"],
+            // Stella documents one installed name, always lower case.
+            Self::Stella => &["stella"],
         }
     }
 }
@@ -313,9 +317,32 @@ fn version_probe_argument(emulator: InventoryEmulator) -> &'static str {
     }
 }
 
+/// The profile locations a version probe is given: all inside `root`.
+fn throwaway_profile_environment(
+    root: &Path,
+    real_home: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, PathBuf)> {
+    let mut environment = vec![
+        ("HOME", root.to_path_buf()),
+        ("XDG_CONFIG_HOME", root.join("config")),
+        ("XDG_DATA_HOME", root.join("data")),
+        ("XDG_CACHE_HOME", root.join("cache")),
+        ("XDG_STATE_HOME", root.join("state")),
+    ];
+    if let Some(home) = real_home {
+        environment.push((
+            "FLATPAK_USER_DIR",
+            Path::new(home).join(".local/share/flatpak"),
+        ));
+    }
+    environment
+}
+
 fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
     // shadPS4 has no read-only version probe: user paths are initialized
     // before argument parsing. Its adapter uses static recognition instead.
+    // Stella is recognised by name and never executed for discovery: its
+    // command line is not a documented version query and it opens a window.
     // Flycast has no version CLI; its cheat installer uses pinned artifact hashes.
     // PCSX2-Qt rejects `--version` with a modal "Unknown parameter" dialog and
     // keeps running, so it is never executed to read a version.
@@ -327,13 +354,28 @@ fn probe_version(path: &Path, emulator: InventoryEmulator) -> Option<String> {
         emulator,
         InventoryEmulator::ShadPs4
             | InventoryEmulator::Flycast
+            | InventoryEmulator::Stella
             | InventoryEmulator::Pcsx2
             | InventoryEmulator::Xemu
     ) {
         return None;
     }
+    // An emulator may write into its profile on any start, a version query
+    // included (measured: RPCS3 `--version` rewrites its session log and
+    // rotates the previous one). So the probe runs on a throwaway profile
+    // that is removed afterwards and can never touch the player's own. A
+    // wrapper that runs a Flatpak still finds the user's installed apps.
+    let throwaway = tempfile::Builder::new()
+        .prefix("emuwiz-version-probe-")
+        .tempdir()
+        .ok()?;
     let mut child = Command::new(path)
         .arg(version_probe_argument(emulator))
+        .envs(throwaway_profile_environment(
+            throwaway.path(),
+            std::env::var_os("HOME").as_deref(),
+        ))
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -419,6 +461,7 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
             InventoryEmulator::Ppsspp,
             InventoryEmulator::DuckStation,
             InventoryEmulator::Xemu,
+            InventoryEmulator::Stella,
         ] {
             for name in emulator.executable_names() {
                 let path = directory.join(name);
@@ -495,6 +538,35 @@ fn discover_in_path_entries(path_entries: Vec<PathBuf>, probe_versions: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_stella_on_path_is_found_by_name_and_never_executed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("was-run");
+        let stella = dir.path().join("stella");
+        std::fs::write(
+            &stella,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stella, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Probe mode is the one that would run a version query.
+        let inventory = discover_in_path_entries(vec![dir.path().to_path_buf()], true);
+        assert!(
+            inventory
+                .installations
+                .iter()
+                .any(|i| i.emulator == InventoryEmulator::Stella && i.executable_path == stella),
+            "{:?}",
+            inventory.installations
+        );
+        assert!(
+            !marker.exists(),
+            "Stella must not be executed for discovery"
+        );
+    }
+
     #[test]
     fn version_parsing_fails_closed() {
         assert_eq!(
@@ -534,6 +606,43 @@ mod tests {
             "qt.qpa: KDE platform theme loaded\nDolphin 2509-1"
         )));
         assert!(!is_kde_file_manager(None));
+    }
+
+    /// A version probe never runs on the player's own profile: every
+    /// profile location it is given lies in a throwaway folder that is gone
+    /// afterwards, and what the emulator writes there goes with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_probe_runs_on_a_throwaway_profile_that_is_removed_afterwards() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let emulator = dir.path().join("rpcs3");
+        fs::write(
+            &emulator,
+            "#!/bin/sh\nmkdir -p \"$XDG_CACHE_HOME\" && echo log > \"$XDG_CACHE_HOME/RPCS3.log\"\n\
+             echo \"$HOME|$XDG_CONFIG_HOME|$XDG_DATA_HOME|$XDG_CACHE_HOME|$XDG_STATE_HOME\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&emulator, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = probe_version(&emulator, InventoryEmulator::Rpcs3).unwrap();
+        let places: Vec<&str> = output.trim().split('|').collect();
+        assert_eq!(places.len(), 5);
+        let root = Path::new(places[0]);
+        assert!(
+            root.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("emuwiz-version-probe-"))
+        );
+        assert_ne!(Some(root.as_os_str()), env::var_os("HOME").as_deref());
+        for place in &places {
+            assert!(Path::new(place).starts_with(root), "{place}");
+        }
+        assert!(!root.exists(), "the throwaway profile is removed");
+        // A Flatpak wrapper still finds the user's installed apps.
+        let environment = throwaway_profile_environment(root, Some("/home/someone".as_ref()));
+        assert!(environment.contains(&(
+            "FLATPAK_USER_DIR",
+            PathBuf::from("/home/someone/.local/share/flatpak")
+        )));
     }
 
     #[cfg(unix)]

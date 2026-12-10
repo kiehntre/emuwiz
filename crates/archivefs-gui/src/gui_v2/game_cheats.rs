@@ -88,8 +88,10 @@ impl GameCheats {
     }
 
     fn load(&mut self, content: &Path) {
-        let meta = std::fs::symlink_metadata(content).ok();
-        let stamp = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+        // Asked off this thread unless the file is on this computer's own
+        // disks; nothing is shown until its facts are known.
+        let meta = crate::storage_gate::facts(content);
+        let stamp = meta.as_ref().map(|m| (m.size, m.modified_time()));
         let same = matches!(
             (&self.for_file, stamp),
             (Some((p, s, t)), Some((ls, lt))) if p == content && *s == ls && *t == lt
@@ -105,8 +107,8 @@ impl GameCheats {
             return;
         };
         self.for_file = Some((content.to_path_buf(), size, time));
-        let plain = meta.is_some_and(|m| m.file_type().is_file());
-        if !plain || size > MAX_GAME_BYTES {
+        let plain = meta.is_some_and(|m| m.is_file());
+        if !plain {
             return;
         }
         let (_, store) = match open_store() {
@@ -124,15 +126,43 @@ impl GameCheats {
                 return;
             }
         }
-        match GameKey::of_file(content) {
+        // A cartridge is keyed by its whole file; a larger file only as a
+        // PlayStation 2 disc (serial and executable CRC, a bounded read),
+        // the way Cheat Finder saved its cheats. Either is found off this
+        // thread, and once for an unchanged file, and by the child reader
+        // unless the file is on this computer's own disks.
+        let job = if size <= MAX_GAME_BYTES {
+            "cheat-key"
+        } else {
+            "ps2-cheat-key"
+        };
+        let Some(key) = crate::storage_gate::job(job, &[], content) else {
+            // Not known yet: looked at again on the next frame.
+            self.for_file = None;
+            return;
+        };
+        let key = match &*key {
+            Ok(answer) if answer.len() == 44 => Ok(GameKey {
+                sha256: answer[..32].try_into().unwrap_or_default(),
+                crc32: u32::from_le_bytes(answer[32..36].try_into().unwrap_or_default()),
+                size: u64::from_le_bytes(answer[36..44].try_into().unwrap_or_default()),
+                basename_hint: content
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            }),
+            Ok(_) => Err("the game file could not be read".to_string()),
+            Err(error) => Err(error.clone()),
+        };
+        match &key {
             Ok(key) => {
-                match store.list(&key) {
+                match store.list(key) {
                     Ok(c) => self.cheats = c,
                     Err(e) => self.error = Some(e),
                 }
-                self.key = Some(key);
+                self.key = Some(key.clone());
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => self.error = Some(e.clone()),
         }
     }
 
@@ -144,9 +174,11 @@ impl GameCheats {
         self.note = None;
         match restore(backup) {
             Ok(msg) => {
+                // `load` starts from a clean card, so any error it leaves is
+                // from reading the card just now and must stay visible beside
+                // the restore result (Codex, #723).
                 self.invalidate();
                 self.load(content);
-                self.error = None;
                 self.note = Some(msg);
             }
             Err(e) => self.error = Some(e),
@@ -156,6 +188,11 @@ impl GameCheats {
     #[cfg(test)]
     pub(super) fn restore_for_test(&mut self, content: &Path, backup: &Path) {
         self.restore_into_card(content, backup);
+    }
+
+    #[cfg(test)]
+    pub(super) fn messages_for_test(&self) -> (Option<&str>, Option<&str>) {
+        (self.error.as_deref(), self.note.as_deref())
     }
 
     #[cfg(test)]

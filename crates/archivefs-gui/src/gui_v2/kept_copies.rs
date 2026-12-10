@@ -761,14 +761,14 @@ fn one_copy(ui: &mut egui::Ui, copy: &KeptCopy, busy: bool) -> Option<(&'static 
     if let Some(problem) = &copy.last.problem {
         ui.colored_label(theme::warning(ui), problem);
     }
-    let blocked = match copy.in_use {
-        EmulatorQuiescence::Closed => None,
-        EmulatorQuiescence::Running => Some("Close the emulator first."),
-        EmulatorQuiescence::CardInUse => Some("A program has this copy open. Close it first."),
-        EmulatorQuiescence::Unknown => {
-            Some("EmuWiz cannot tell whether the emulator is closed, so nothing is copied.")
-        }
-    };
+    // Which emulator is in the way and why, as the check itself found it.
+    let blocked =
+        match copy.in_use {
+            EmulatorQuiescence::Closed => None,
+            _ => Some(copy.in_use_why.as_deref().unwrap_or(
+                "EmuWiz cannot tell whether the emulator is closed, so nothing is copied.",
+            )),
+        };
     if let Some(reason) = blocked {
         ui.colored_label(theme::warning(ui), reason);
     }
@@ -940,6 +940,17 @@ pub(super) fn settings(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Automatic backups kept of each copy:");
             ui.add(egui::DragValue::new(&mut settings.keep).range(1..=100));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Snes9x backups kept of each game before a save choice:");
+            if let Some(keep) = settings.save_choice_keep.as_mut() {
+                ui.add(egui::DragValue::new(keep).range(1..=100));
+            }
+            let mut all = settings.save_choice_keep.is_none();
+            if ui.checkbox(&mut all, "Keep all").changed() {
+                settings.save_choice_keep =
+                    (!all).then_some(destination::DEFAULT_SAVE_CHOICE_KEEP);
+            }
         });
         ui.weak("Older automatic ones are removed. Backups you make yourself, and those a restore you can still undo needs, are never removed. Each backup is the whole copy; none is made when nothing has changed.");
         if *settings != before {

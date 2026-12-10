@@ -34,6 +34,10 @@ pub struct SnapshotListing {
     pub snapshots: Vec<SaveSnapshot>,
     /// Unreadable or malformed entries. They are reported, never repaired.
     pub warnings: Vec<String>,
+    /// The game folder or snapshot folder behind each warning that is about
+    /// exactly one such folder. Fewer of these than warnings means part of
+    /// the listing is missing with no telling whose it was.
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// Lists complete published snapshots under `root/<game>/<snapshot>`.
@@ -62,6 +66,7 @@ pub fn list_snapshots(root: &Path) -> SnapshotListing {
             listing
                 .warnings
                 .push(format!("{}: could not be read", game_dir.display()));
+            listing.unreadable.push(game_dir);
             continue;
         };
         let mut snapshot_dirs = entries
@@ -82,9 +87,12 @@ pub fn list_snapshots(root: &Path) -> SnapshotListing {
                     manifest,
                     storage_path,
                 }),
-                Err(detail) => listing
-                    .warnings
-                    .push(format!("{}: {detail}", storage_path.display())),
+                Err(detail) => {
+                    listing
+                        .warnings
+                        .push(format!("{}: {detail}", storage_path.display()));
+                    listing.unreadable.push(storage_path);
+                }
             }
         }
     }
@@ -271,6 +279,34 @@ pub fn restore_quiescence(
         return SaveQuiescenceRequirement::Unknown;
     }
     match observe_card_now(observer, &closure_binding(emulator, save_path), save_path) {
+        EmulatorQuiescence::Closed => SaveQuiescenceRequirement::ConfirmedClosed,
+        EmulatorQuiescence::Running => SaveQuiescenceRequirement::Running,
+        EmulatorQuiescence::CardInUse => SaveQuiescenceRequirement::InUse,
+        EmulatorQuiescence::Unknown => SaveQuiescenceRequirement::Unknown,
+    }
+}
+
+/// [`restore_quiescence`] for a restore that may create `save_path` (#774
+/// carry-over): when the save itself is absent, closure is proved by the
+/// provider's strict missing-save scan
+/// ([`QuiescenceProvider::observe_missing_target`], `Unknown` unless the
+/// provider can prove it), as the guarded restore itself does.
+pub fn restore_quiescence_creating(
+    emulator: StateEmulator,
+    save_path: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> SaveQuiescenceRequirement {
+    let missing = matches!(
+        std::fs::symlink_metadata(save_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if !missing {
+        return restore_quiescence(emulator, save_path, observer);
+    }
+    if !snapshot_closure_supported(emulator) {
+        return SaveQuiescenceRequirement::Unknown;
+    }
+    match observer.observe_missing_target(&closure_binding(emulator, save_path)) {
         EmulatorQuiescence::Closed => SaveQuiescenceRequirement::ConfirmedClosed,
         EmulatorQuiescence::Running => SaveQuiescenceRequirement::Running,
         EmulatorQuiescence::CardInUse => SaveQuiescenceRequirement::InUse,

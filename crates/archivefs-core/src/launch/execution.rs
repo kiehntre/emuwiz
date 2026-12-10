@@ -683,9 +683,26 @@ fn preflight_retroarch_launch_for(
         ));
     }
 
-    if let Some(detail) =
-        crate::ingestion::disc_sheet::launch_refusal(content_path, &request.expected_platform_id)
-    {
+    // A disc sheet reached through a library link is checked where it really
+    // is: its tracks are beside the real sheet, not beside the link.
+    let real_sheet = if super::linked_media::is_linked_descriptor(content_path) {
+        Some(
+            crate::scan_links::linked_game_binding(content_path)
+                .map_err(|detail| {
+                    preflight_error(
+                        LaunchPreflightErrorKind::CandidateContentUnsupported,
+                        detail,
+                    )
+                })?
+                .target,
+        )
+    } else {
+        None
+    };
+    if let Some(detail) = crate::ingestion::disc_sheet::launch_refusal(
+        real_sheet.as_deref().unwrap_or(content_path),
+        &request.expected_platform_id,
+    ) {
         return Err(preflight_error(
             LaunchPreflightErrorKind::CandidateContentUnsupported,
             detail,
@@ -1157,11 +1174,22 @@ fn inspect_and_capture_content_identity(
             format!("{}: {io_error}", path.display()),
         )
     })?;
-    if metadata.file_type().is_symlink() {
-        return Err(preflight_error(
-            LaunchPreflightErrorKind::ContentIsSymlink,
-            "content path is a symlink",
-        ));
+    if metadata.file_type().is_symlink() || crate::scan_links::runs_through_link(path) {
+        // A library link (the file, or a followed folder above it): the game
+        // is read through it (never written), and
+        // the identity bound is the opened target's, so the re-check before
+        // spawn compares the game's bytes, not the link. The emulator is
+        // still given the link path, so saves are named after it.
+        if crate::archive_kind(path).is_some_and(|kind| kind.is_mount_input()) {
+            return Err(preflight_error(
+                LaunchPreflightErrorKind::ContentRequiresMount,
+                "content path is an outer archive/mount-input path, not direct content",
+            ));
+        }
+        let binding = crate::scan_links::linked_game_binding(path).map_err(|detail| {
+            preflight_error(LaunchPreflightErrorKind::ContentIsSymlink, detail)
+        })?;
+        return Ok(binding.captured_identity());
     }
     if !metadata.is_file() {
         return Err(preflight_error(
@@ -1190,8 +1218,10 @@ fn fresh_identity_status(
     // catalogue boundary" its own doc comment requires, not a filename
     // guess - the platform hint here is the caller's already-approved
     // identity, never derived from this path's name or extension.
-    let report =
-        inspect_catalogued_game_identity(content_path, Some(&request.expected_platform_id));
+    let report = crate::game_identity::inspect_library_game_identity(
+        content_path,
+        Some(&request.expected_platform_id),
+    );
     let (identity_status, _facts) = canonical_identity_from_game_report(&report);
     match &identity_status {
         CanonicalIdentityStatus::Resolved(resolved) => {
@@ -1365,10 +1395,21 @@ pub struct LaunchedRetroArchProcess {
     /// A zipped cartridge's private extracted copy; removed when the process
     /// has exited or this value is dropped.
     staged_cartridge: Option<crate::zip_cartridge_stage::StagedCartridge>,
+    /// A linked disc's launch layout (links to its real tracks); retired when
+    /// the process has exited.
+    linked_media: Option<super::linked_media::StagedLinkedMedia>,
 }
 
 impl Drop for LaunchedRetroArchProcess {
     fn drop(&mut self) {
+        // The emulator may still be reading a linked disc's layout: keep the
+        // layout and its lock (so nothing retires it underneath the game);
+        // it is retired from its own record once no launch holds it.
+        if self.watched.is_running()
+            && let Some(layout) = self.linked_media.take()
+        {
+            std::mem::forget(layout);
+        }
         // Never delete a zipped cartridge's copy while the emulator may still
         // be reading it: keep the directory instead.
         if self.watched.is_running()
@@ -1391,6 +1432,11 @@ impl LaunchedRetroArchProcess {
     pub fn poll(&mut self) -> Option<&LaunchExitReport> {
         if self.watched.poll().is_some() {
             self.staged_cartridge = None;
+            if let Some(layout) = self.linked_media.take() {
+                // Removes only the links EmuWiz made; anything else in the
+                // folder (a save the core wrote there) stays.
+                super::linked_media::retire_linked_media(layout);
+            }
         }
         self.watched.poll()
     }
@@ -1728,6 +1774,7 @@ fn spawn_retroarch_inner(
         .map_err(LaunchSpawnError::Spawn)?;
     Ok(LaunchedRetroArchProcess {
         staged_cartridge: None,
+        linked_media: None,
         pid: watched.pid,
         command_facts: facts,
         cheat_tracking,
@@ -1837,8 +1884,82 @@ pub fn preflight_and_launch_retroarch(
     filesystem: &dyn ReadOnlyHostFilesystem,
     environment: &DiscoveryEnvironment,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
-    let command = preflight_retroarch_launch(request, filesystem, environment)?;
-    Ok(spawn_retroarch(command)?)
+    let mut command = preflight_retroarch_launch(request, filesystem, environment)?;
+    let style = add_picture_style(&mut command, request, filesystem, environment);
+    let process = spawn_with_style(command, style)?;
+    Ok(process)
+}
+
+/// [`spawn_retroarch`], then (when a picture style runs RetroArch on a copy
+/// of the person's settings) keeps what they change during play once it exits.
+fn spawn_with_style(
+    command: RetroArchCommand,
+    style: Option<crate::apollo::retroarch::PendingStyleWriteback>,
+) -> Result<LaunchedRetroArchProcess, LaunchSpawnError> {
+    match spawn_retroarch(command) {
+        Ok(process) => {
+            if let Some(style) = style {
+                style.watch(process.pid);
+            }
+            Ok(process)
+        }
+        Err(error) => {
+            if let Some(style) = style {
+                style.discard();
+            }
+            Err(error)
+        }
+    }
+}
+
+/// APOLLO: adds the picture style remembered for this game (else for its
+/// system) to a plain Play command, after every check and only when the
+/// game is really being started, so a preview or a refused launch writes
+/// nothing. Play with cheats builds its own settings and never calls this.
+/// Never blocks Play: anything missing is logged and RetroArch then uses
+/// the person's own settings, exactly as before.
+fn add_picture_style(
+    command: &mut RetroArchCommand,
+    request: &RetroArchLaunchRequest,
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    environment: &DiscoveryEnvironment,
+) -> Option<crate::apollo::retroarch::PendingStyleWriteback> {
+    if cfg!(test) {
+        return None;
+    }
+    let (store, output_dir, backup_dir) = match (
+        crate::apollo::default_display_presets_path(),
+        crate::app_dirs::data_path("apollo"),
+        crate::app_dirs::data_path("retroarch-settings-backups"),
+    ) {
+        (Ok(store), Ok(dir), Ok(backups)) => (store, dir, backups),
+        _ => return None,
+    };
+    if !store.exists() {
+        return None;
+    }
+    let (config, shaders) = match super::cheat_runtime_retroarch::real_retroarch_display_folders(
+        command,
+        filesystem,
+        environment,
+    ) {
+        Ok(found) => found,
+        Err(error) => {
+            log::warn!("APOLLO: picture style not applied: {error}");
+            return None;
+        }
+    };
+    crate::apollo::retroarch::apply_remembered_retroarch_style(
+        &store,
+        &output_dir,
+        &backup_dir,
+        &request.expected_platform_id,
+        Some(&request.expected_game_key),
+        &config,
+        shaders.as_deref(),
+        &mut command.arguments,
+    )
+    .and_then(|applied| applied.writeback)
 }
 
 /// [`preflight_retroarch_launch`] (unchanged) followed, when Preview planned
@@ -2266,9 +2387,17 @@ pub fn zipped_cartridge_save_findings(
 pub struct PreparedRetroArchLaunch {
     pub command: RetroArchCommand,
     staged_cartridge: Option<crate::zip_cartridge_stage::StagedCartridge>,
+    linked_media: Option<super::linked_media::StagedLinkedMedia>,
 }
 
 impl PreparedRetroArchLaunch {
+    /// The layout file RetroArch would be given, for a linked disc sheet.
+    pub fn linked_layout_path(&self) -> Option<&Path> {
+        self.linked_media
+            .as_ref()
+            .map(|layout| layout.launch_path.as_path())
+    }
+
     /// The extracted copy RetroArch would be given, for a zipped cartridge.
     pub fn staged_content_path(&self) -> Option<&Path> {
         self.staged_cartridge.as_ref().map(|staged| staged.path())
@@ -2285,10 +2414,12 @@ pub fn preflight_and_launch_retroarch_with_playlist(
         &crate::launch::multidisc_launch::MultiDiscPlaylist,
     )>,
 ) -> Result<LaunchedRetroArchProcess, LaunchExecutionError> {
-    let prepared =
+    let mut prepared =
         prepare_retroarch_launch_with_playlist(request, filesystem, environment, playlist)?;
-    let mut process = spawn_retroarch(prepared.command)?;
+    let style = add_picture_style(&mut prepared.command, request, filesystem, environment);
+    let mut process = spawn_with_style(prepared.command, style)?;
     process.staged_cartridge = prepared.staged_cartridge;
+    process.linked_media = prepared.linked_media;
     Ok(process)
 }
 
@@ -2418,6 +2549,7 @@ pub fn prepare_retroarch_launch_with_playlist(
                 environment,
                 playlist,
             )?;
+            command.selection.staged_from = Some(request.selected_content_path.clone());
             // A zipped Amiga game with several disks: every check above held
             // the boot disk; RetroArch is given the staged M3U beside it so
             // all of that game's disks (and only those) can be swapped in.
@@ -2444,6 +2576,7 @@ pub fn prepare_retroarch_launch_with_playlist(
             return Ok(PreparedRetroArchLaunch {
                 command,
                 staged_cartridge: Some(staged),
+                linked_media: None,
             });
         }
         Err(crate::zip_cartridge_stage::StageZipError::NotApplicable) => {}
@@ -2460,11 +2593,43 @@ pub fn prepare_retroarch_launch_with_playlist(
             ));
         }
     }
-    let command =
+    let mut command =
         preflight_retroarch_launch_with_playlist(request, filesystem, environment, playlist)?;
+    // A disc sheet (or disc list) that is itself a library link: RetroArch
+    // opens tracks beside the file it is given, so it is given a layout of
+    // links to the real tracks, named as the library names the game. No disc
+    // image is copied. A sheet inside a followed folder link needs none: its
+    // tracks are beside it there.
+    let content = &request.selected_content_path;
+    let linked_media = if playlist.is_none()
+        && crate::scan_links::is_link(content)
+        && super::linked_media::is_linked_descriptor(content)
+    {
+        let refuse = |detail: String| {
+            preflight_error(
+                LaunchPreflightErrorKind::CandidateContentUnsupported,
+                format!("the linked disc cannot be launched: {detail}"),
+            )
+        };
+        let media = super::linked_media::resolve_linked_media(content)
+            .map_err(refuse)?
+            .ok_or_else(|| refuse("it is not a disc sheet or disc list".into()))?;
+        let staged = super::linked_media::stage_linked_media(
+            &super::linked_media::linked_media_root(),
+            &media,
+        )
+        .map_err(refuse)?;
+        swap_content_argument(&mut command.arguments, content, &staged.launch_path)
+            .map_err(refuse)?;
+        super::linked_media::recheck_linked_media(&staged).map_err(refuse)?;
+        Some(staged)
+    } else {
+        None
+    };
     Ok(PreparedRetroArchLaunch {
         command,
         staged_cartridge: None,
+        linked_media,
     })
 }
 

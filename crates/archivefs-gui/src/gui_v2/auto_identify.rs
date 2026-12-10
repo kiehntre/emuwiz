@@ -10,15 +10,15 @@
 //! it was reading, and tries again later. Results land where Check Games puts
 //! them, so every page reads them in the usual way.
 use archivefs_core::dat::auto_identify::{
-    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassProgress, AutoPassReport, AutoPhase,
-    lower_this_thread_priority, run_background_pass,
+    AutoPassHeld, AutoPassInputs, AutoPassLimits, AutoPassPlans, AutoPassProgress, AutoPassReport,
+    AutoPhase, lower_this_thread_priority, run_background_pass_reusing,
 };
 use archivefs_core::dat::reaudit::{ReauditCatalogues, ReauditProgress};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -37,6 +37,33 @@ pub(super) const AFTER_OTHER_WORK: Duration = Duration::from_secs(30);
 pub(super) const AFTER_REFUSAL: Duration = Duration::from_secs(300);
 
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
+
+/// The plans a run keeps between passes, and how often they were dropped:
+/// a pass puts back what is left only when nothing dropped them meanwhile.
+#[derive(Default)]
+pub(super) struct KeptPlans {
+    plans: Option<AutoPassPlans>,
+    generation: u64,
+}
+
+impl KeptPlans {
+    /// Takes the plans out for one pass, with the generation they belong to.
+    fn take(&mut self) -> (Option<AutoPassPlans>, u64) {
+        (self.plans.take(), self.generation)
+    }
+
+    /// Puts back what a pass left, unless they were dropped since it began.
+    fn put_back(&mut self, plans: Option<AutoPassPlans>, generation: u64) {
+        if self.generation == generation {
+            self.plans = plans;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_kept(&self) -> bool {
+        self.plans.is_some()
+    }
+}
 
 pub(super) enum Message {
     Progress(AutoPassProgress),
@@ -71,6 +98,8 @@ pub(super) struct State {
     pub totals: Totals,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
+    /// The exact technical reason behind `problem`, shown under Advanced.
+    pub problem_details: Option<String>,
     /// The last finished pass left nothing for later.
     pub up_to_date: bool,
     /// The verified library backup taken this session before the first save.
@@ -82,6 +111,10 @@ pub(super) struct State {
     /// Told to the worker every frame; the core pass reads it between sets
     /// and from its watcher while a set is read.
     others_busy: Arc<AtomicBool>,
+    /// What the passes of this run still have to read, so that a run of many
+    /// passes plans once. Dropped whenever the library is read again for any
+    /// other reason than this run's own results.
+    plans: Arc<Mutex<KeptPlans>>,
     /// Rows were saved: the library must be read again.
     saved: bool,
     /// The next library load is the reload this asked for; it is not a new
@@ -100,12 +133,14 @@ impl Default for State {
             running: None,
             totals: Totals::default(),
             problem: None,
+            problem_details: None,
             backup_taken: None,
             up_to_date: false,
             waiting_for_other_work: false,
             receiver: None,
             cancel: None,
             others_busy: Arc::new(AtomicBool::new(false)),
+            plans: Arc::default(),
             saved: false,
             own_reload: false,
             was_loading: false,
@@ -168,6 +203,7 @@ impl State {
         if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
             if !std::mem::take(&mut self.own_reload) {
+                self.forget_plans();
                 self.ask(now + FIRST_DELAY);
             }
         }
@@ -185,6 +221,19 @@ impl State {
             && !frame.others_busy
             && !frame.loading
             && self.due.is_some_and(|due| now >= due)
+    }
+
+    /// The next pass plans afresh.
+    pub(super) fn forget_plans(&self) {
+        if let Ok(mut kept) = self.plans.lock() {
+            kept.plans = None;
+            kept.generation = kept.generation.wrapping_add(1);
+        }
+    }
+
+    /// The plans kept for the next pass, shared with its worker.
+    pub(super) fn plans(&self) -> Arc<Mutex<KeptPlans>> {
+        self.plans.clone()
     }
 
     fn request_stop(&mut self) {
@@ -296,6 +345,7 @@ impl State {
         match result {
             Ok(report) => {
                 self.problem = None;
+                self.problem_details = None;
                 if let Some(backup) = &report.backup_taken {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
@@ -320,13 +370,26 @@ impl State {
                         self.ask(now + AFTER_REFUSAL);
                     }
                     Some(AutoPassHeld::Gate(why)) => {
-                        self.problem = Some(why.clone());
+                        // A reason already in plain words is shown as it is; the
+                        // operating-system wording is replaced, and kept under
+                        // Advanced.
+                        match gate_plain_text(why) {
+                            Some(plain) => {
+                                self.problem = Some(plain);
+                                self.problem_details = Some(why.clone());
+                            }
+                            None => {
+                                self.problem = Some(why.clone());
+                                self.problem_details = None;
+                            }
+                        }
                         self.ask(now + AFTER_REFUSAL);
                     }
                 }
             }
             Err(error) => {
                 self.problem = Some(error);
+                self.problem_details = None;
                 self.ask(now + AFTER_REFUSAL);
             }
         }
@@ -361,7 +424,7 @@ impl State {
             );
         }
         if self.stopped_for_session {
-            return "Stopped until EmuWiz is opened again. Finished results are kept.".into();
+            return "Paused. Finished results are kept; Resume carries on with the games that are left. It also starts again by itself the next time EmuWiz opens.".into();
         }
         if let Some(problem) = &self.problem {
             return format!("Waiting to try again: {problem}");
@@ -402,17 +465,33 @@ impl State {
             }
             if self.enabled {
                 if self.busy() && !self.stopped_for_session {
-                    if ui.small_button("Stop for now").clicked() {
+                    if ui.small_button("Pause").clicked() {
                         self.stop_for_session();
                     }
-                } else if self.stopped_for_session && ui.small_button("Start again").clicked() {
+                } else if self.stopped_for_session && ui.small_button("Resume").clicked() {
                     self.resume(now);
                 }
             }
             ui.weak(self.status_line());
         });
+        if let Some(details) = &self.problem_details {
+            ui.collapsing("Advanced: technical details", |ui| {
+                ui.label(details);
+            });
+        }
         changed
     }
+}
+
+/// The plain sentence for a closed journal-writer gate. The gate's own wording
+/// names a process and an operating-system error, which belongs under Advanced.
+fn gate_plain_text(why: &str) -> Option<String> {
+    if why.contains(archivefs_core::dat::rename_apply::writer_gate::HIDDEN_WRITER_RUNNING) {
+        return Some("Another copy of EmuWiz seems to be running. Close that EmuWiz window or terminal copy, then try again. Nothing was changed.".to_string());
+    }
+    why.contains("cannot inspect running process").then(|| {
+        "EmuWiz cannot check whether another copy of it is running from here (this often happens inside a restricted test sandbox). It is waiting rather than risk your library. Nothing was changed.".to_string()
+    })
 }
 
 fn count(n: usize) -> String {
@@ -425,6 +504,7 @@ fn production_pass(
     cancel: &AtomicBool,
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
+    plans: &Mutex<KeptPlans>,
 ) -> Result<AutoPassReport, String> {
     lower_this_thread_priority();
     let database = archivefs_core::default_database_path().map_err(|e| e.to_string())?;
@@ -435,7 +515,13 @@ fn production_pass(
         .as_ref()
         .map(TrustedRoots::from_config)
         .unwrap_or_else(TrustedRoots::none);
-    run_background_pass(
+    // Taken out for the pass, so no other pass can read the same plan; the
+    // pass puts back what is left only when it finished its sets.
+    let (mut kept, generation) = plans
+        .lock()
+        .map(|mut plans| plans.take())
+        .unwrap_or((None, 0));
+    let report = run_background_pass_reusing(
         &database,
         &AutoPassInputs {
             configured: &configured,
@@ -454,7 +540,12 @@ fn production_pass(
         AutoPassLimits::default(),
         cancel,
         progress,
-    )
+        &mut kept,
+    );
+    if let Ok(mut plans) = plans.lock() {
+        plans.put_back(kept, generation);
+    }
+    report
 }
 
 impl super::App {
@@ -462,7 +553,7 @@ impl super::App {
     fn other_library_work(&self) -> bool {
         self.load_job.is_some()
             || self.scan_job.is_some()
-            || self.activity.active() > 0
+            || self.activity.library_work_active()
             || self.saved_recheck.busy()
             || self.game_dat_check.busy()
             || self.folder_check.busy()
@@ -489,7 +580,11 @@ impl super::App {
         };
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
-            self.auto_identify.start_with(production_pass);
+            let plans = self.auto_identify.plans();
+            self.auto_identify
+                .start_with(move |cancel, others, progress| {
+                    production_pass(cancel, others, progress, &plans)
+                });
         }
     }
 

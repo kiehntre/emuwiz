@@ -65,6 +65,10 @@
 #                            0 = no limit). See "Concurrent builds" below
 #   EMUWIZ_CARGO_SLOT_DIR    where the build-slot lock files live
 #                            (default ~/.cache/emuwiz-cargo-build-slots)
+#   EMUWIZ_CARGO_PRIORITY    1 = a release-priority build: gets the next free build slot
+#                            ahead of ordinary builds. See "Concurrent builds" below
+#   EMUWIZ_CARGO_PRIORITY_MAX_WAIT  longest an ordinary build stands aside for one, in
+#                            seconds (default 3600)
 #   EMUWIZ_CARGO_SCCACHE     1 = same as --sccache
 #   EMUWIZ_SCCACHE_DIR       sccache directory (default ~/.cache/emuwiz-sccache)
 #   EMUWIZ_SCCACHE_SIZE      cache size cap, e.g. 2G (default 2G)
@@ -132,12 +136,16 @@
 # slot locks in EMUWIZ_CARGO_SLOT_DIR (flock) and holds it until cargo exits; when all
 # are taken it says so once and waits on the lock itself (no fixed sleep), starting as
 # soon as a slot frees. This limits how many builds run, not how many jobs each build
-# uses. --rust-analyzer runs, --print-target and the designation commands take no slot,
+# uses. --rust-analyzer runs, `fmt`, --print-target and the designation commands take no slot,
 # and a cargo-iso started inside a build that already holds one (EMUWIZ_CARGO_SLOT set)
 # never waits for a second. A slot is held for the whole cargo run, so a long `cargo-iso test`
 # (for example an --ignored proof run) keeps its slot until the tests finish, not just
 # while compiling. A slot file that cannot be opened skips the limit with a note and never
-# blocks the build. Under the lifecycle tracker (the default) cargo never
+# blocks the build. A release-priority build (EMUWIZ_CARGO_PRIORITY=1; the coordinator names
+# the task) is not overtaken: while it waits for a slot, ordinary builds that have not started
+# stand aside, for at most EMUWIZ_CARGO_PRIORITY_MAX_WAIT seconds. Running builds are never
+# stopped, the limit stays the same, and a priority build that dies stops counting at once
+# (its marker is a lock the kernel releases). Under the lifecycle tracker (the default) cargo never
 # inherits the slot; with EMUWIZ_RETENTION=0 cargo is exec'd with it, so a daemon cargo
 # leaves running (an sccache server, for example) would keep that slot until it exits.
 #
@@ -583,20 +591,57 @@ case "$max_builds" in
   ''|*[!0-9]*) echo "cargo-iso: EMUWIZ_CARGO_MAX_BUILDS must be a whole number, got '$max_builds'" >&2; exit 2 ;;
 esac
 slot_dir="${EMUWIZ_CARGO_SLOT_DIR:-$home/.cache/emuwiz-cargo-build-slots}"
-if [ "$ra_mode" -eq 0 ] && [ "$max_builds" -gt 0 ] && [ -z "${EMUWIZ_CARGO_SLOT:-}" ]; then
+# `cargo fmt` compiles nothing and takes seconds: it never waits for, or holds, a build slot.
+light=0
+for a in "$@"; do
+  case "$a" in +*) continue ;; fmt) light=1 ;; esac
+  break
+done
+if [ "$ra_mode" -eq 0 ] && [ "$light" -eq 0 ] && [ "$max_builds" -gt 0 ] && [ -z "${EMUWIZ_CARGO_SLOT:-}" ]; then
   if command -v flock >/dev/null 2>&1 && mkdir -p -- "$slot_dir" 2>/dev/null && [ -w "$slot_dir" ]; then
     slot=""
     announced=0
     next=0
     slot_broken=""
+    # Release-priority builds (EMUWIZ_CARGO_PRIORITY=1, see the header): while one waits for a
+    # slot it holds a shared lock on priority.lock, and ordinary builds leave the slots alone.
+    prio_lock="$slot_dir/priority.lock"
+    prio_max="${EMUWIZ_CARGO_PRIORITY_MAX_WAIT:-3600}"
+    case "$prio_max" in ''|*[!0-9]*) prio_max=3600 ;; esac
+    prio_me=0; [ "${EMUWIZ_CARGO_PRIORITY:-0}" = "1" ] && prio_me=1
+    prio_said=0
+    prio_start=$SECONDS
+    # True while another build holds the priority lock. The kernel drops that lock when its
+    # holder exits, however it exits, so an abandoned marker cannot exist; the time limit
+    # covers a priority build that itself never gets a slot.
+    prio_waiting() {
+      [ "$prio_me" -eq 0 ] && [ $((SECONDS - prio_start)) -lt "$prio_max" ] && [ -e "$prio_lock" ] && ! flock -n -x "$prio_lock" true 2>/dev/null
+    }
     # A slot file that cannot be opened (a directory, another owner's file) must never stop
     # the build: the limit is then skipped with a note, exactly like an unusable slot dir.
     while [ -z "$slot" ]; do
+      if prio_waiting; then
+        if [ "$prio_said" -eq 0 ]; then
+          echo "cargo-iso: a release-priority build is waiting for a build slot; this one starts after it (at most $prio_max s)" >&2
+          prio_said=1; announced=1
+        fi
+        sleep 1
+        continue
+      fi
       for ((i = 0; i < max_builds; i++)); do
         if ! { exec 9>>"$slot_dir/slot-$i.lock"; } 2>/dev/null; then slot_broken="$slot_dir/slot-$i.lock"; break 2; fi
         if flock -n 9; then slot=$i; break; fi
       done
-      [ -n "$slot" ] && break
+      if [ -n "$slot" ]; then
+        # A priority build may have registered while the slots were being tried: the slot is its.
+        if prio_waiting; then { exec 9>&-; } 2>/dev/null || true; slot=""; sleep 1; continue; fi
+        break
+      fi
+      # A priority build marks itself as waiting from here until it has its slot.
+      if [ "$prio_me" -eq 1 ] && [ "$prio_said" -eq 0 ]; then
+        if { exec 7>>"$prio_lock"; } 2>/dev/null; then flock -s 7 || true; fi
+        prio_said=1
+      fi
       if [ "$announced" -eq 0 ]; then
         echo "cargo-iso: $max_builds Cargo builds are already running; this one starts as soon as one finishes (EMUWIZ_CARGO_MAX_BUILDS=0 removes the limit)" >&2
         announced=1
@@ -606,7 +651,10 @@ if [ "$ra_mode" -eq 0 ] && [ "$max_builds" -gt 0 ] && [ -z "${EMUWIZ_CARGO_SLOT:
       if ! { exec 9>>"$slot_dir/slot-$next.lock"; } 2>/dev/null; then slot_broken="$slot_dir/slot-$next.lock"; break; fi
       if flock -w 2 9; then slot=$next; fi
       next=$(( (next + 1) % max_builds ))
+      # A slot that freed while a priority build was waiting belongs to that build.
+      if [ -n "$slot" ] && prio_waiting; then { exec 9>&-; } 2>/dev/null || true; slot=""; fi
     done
+    { exec 7>&-; } 2>/dev/null || true
     if [ -n "$slot_broken" ]; then
       { exec 9>&-; } 2>/dev/null || true
       echo "cargo-iso: note: build-slot limit unavailable ($slot_broken cannot be opened); building without it" >&2

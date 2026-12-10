@@ -51,7 +51,6 @@ use archivefs_core::chd_identity::{
 use archivefs_core::content_evidence::ContentEvidence;
 use archivefs_core::dat::model::ChecksumAlgorithm;
 use archivefs_core::disk_format::{DiskFormatContext, DiskFormatEvidence, inspect_disk_format};
-use archivefs_core::game_identity::inspect_catalogued_game_identity;
 use archivefs_core::gb_header_evidence::{observe_gb_evidence, parse_gb_header};
 use archivefs_core::gba_header_evidence::{observe_gba_evidence, parse_gba_header};
 use archivefs_core::identity_source::hasheous::client::{
@@ -597,7 +596,9 @@ fn inspect_catalogued_identity_for_cdi_snapshot(
             )
             .map_err(|_| "CDI source changed during inspection; refresh Game Details".to_string())
         }
-        None => Ok(inspect_catalogued_game_identity(path, platform_hint)),
+        None => {
+            Ok(archivefs_core::game_identity::inspect_library_game_identity(path, platform_hint))
+        }
     }
 }
 
@@ -636,6 +637,54 @@ pub(crate) fn gather_selected_evidence(
     no_intro_source: Option<&ImportedNoIntroSource>,
 ) -> Result<SelectedEvidenceReport, String> {
     gather_selected_evidence_with_platform(path, None, no_intro_source)
+}
+
+/// Why a game cannot be checked, in plain words. Each is the whole error
+/// message of the identity pass, so the readiness card (and the PS3 package
+/// panel) can show it as it is instead of a raw "could not open <path>".
+/// A place that cannot be reached is never called missing or deleted.
+pub(crate) const LINK_TARGET_UNAVAILABLE: &str = "The drive or folder this game is on cannot be \
+     reached. The drive may not be connected, or the folder may have been moved.";
+/// No link is involved and nothing answers at the game's own path.
+pub(crate) const FILE_UNAVAILABLE: &str = "This game's file cannot be reached where EmuWiz last \
+     saw it. The drive may not be connected, or the file may have been moved or renamed.";
+pub(crate) const NOT_ALLOWED_TO_READ: &str = "This game's file or folder is there, but your user \
+     account is not allowed to read it.";
+pub(crate) const LINK_LEADS_BACK_TO_ITSELF: &str = "This game's link leads back to itself, so \
+     there is no game file behind it.";
+
+/// `Some` when the game's file or folder cannot be opened for one of the
+/// reasons above. One open, on the identity worker, never on the interface
+/// thread; nothing is read. Any other failure keeps its own error. The open
+/// never waits: a named pipe or device at the game's path opens at once
+/// (and is then refused as a special file by the checks that follow)
+/// instead of holding the worker until something writes to it.
+pub(crate) fn plain_refusal(path: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let error = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .err()?;
+    // ENOTCONN, EIO, ENODEV, ESTALE, EHOSTDOWN, a timeout: a mount that has
+    // gone away or does not answer.
+    let storage_gone = matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTCONN | libc::EIO | libc::ENODEV | libc::ESTALE | libc::EHOSTDOWN)
+    ) || error.kind() == std::io::ErrorKind::TimedOut;
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        Some(LINK_LEADS_BACK_TO_ITSELF)
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        Some(NOT_ALLOWED_TO_READ)
+    } else if error.kind() == std::io::ErrorKind::NotFound || storage_gone {
+        Some(if archivefs_core::scan_links::runs_through_link(path) {
+            LINK_TARGET_UNAVAILABLE
+        } else {
+            FILE_UNAVAILABLE
+        })
+    } else {
+        None
+    }
 }
 
 /// How far into a selected file the *fast* structural pass reads. Every
@@ -701,6 +750,9 @@ pub(crate) fn gather_selected_evidence_fast(
     path: &Path,
     platform_hint: Option<&str>,
 ) -> Result<SelectedEvidenceReport, String> {
+    if let Some(reason) = plain_refusal(path) {
+        return Err(reason.into());
+    }
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -825,11 +877,64 @@ pub(crate) fn compute_selected_evidence_enrichment_from_sources(
     )],
     cancel: Option<&AtomicBool>,
 ) -> Result<SelectedEvidenceEnrichment, String> {
-    let trusted_root = path.parent().unwrap_or(path).to_path_buf();
-    let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
-    let hashes = hash_file(path, &trusted, cancel)
-        .map_err(|refusal| format!("could not hash {}: {}", path.display(), refusal.detail()))?;
+    // On this computer's own disks an unchanged file is hashed once, however
+    // often it is selected: the held checksums are used only while the
+    // fingerprint taken when they were read (device, inode, size,
+    // modification and change time) equals what the file shows now.
+    // Elsewhere (network, FUSE and archive mounts) the storage cannot show a
+    // replaced file, so the file is hashed again each time rather than a
+    // DAT match be shown for bytes that may no longer be there. There the
+    // child reader hashes it, stopped at a deadline that grows with the
+    // file's size (or when `cancel` is set): only the checksums come back,
+    // and no read is ever inside this process.
+    use archivefs_core::source_availability::Bounded;
+    // The fingerprint can be offered to an online lookup, so a linked game
+    // is read through its link only when that is allowed for it (real place
+    // in a game folder, or its link authorised). The reader decides that
+    // where it reads (`linked`), so the settings and the link chain are
+    // never read in this process for it.
+    let arguments: &[&str] = if archivefs_core::scan_links::runs_through_link(path) {
+        &["linked"]
+    } else {
+        &[]
+    };
+    let could_not = |why: &str| format!("could not hash {}: {why}", path.display());
+    let hashes: LocalHashes = match crate::storage_gate::watch().job_waiting_if(
+        "hashes",
+        arguments,
+        path,
+        cancel,
+        held_hashes_still_describe,
+    ) {
+        Bounded::Answered(answer) => match &*answer {
+            Ok(json) => {
+                serde_json::from_slice(json).map_err(|error| could_not(&error.to_string()))?
+            }
+            Err(detail) => return Err(could_not(detail)),
+        },
+        other => {
+            return Err(could_not(
+                other.refusal().unwrap_or("its storage did not answer"),
+            ));
+        }
+    };
     Ok(enrichment_from_hashes(hashes, sources))
+}
+
+/// Whether checksums held from an earlier read may stand for the file as it
+/// is now: only on this computer's own disks, and only while the fingerprint
+/// they were read with equals the file's facts as just asked.
+fn held_hashes_still_describe(
+    held: &Result<Vec<u8>, String>,
+    now: &archivefs_core::source_availability::FileFacts,
+    local: bool,
+) -> bool {
+    local
+        && held
+            .as_ref()
+            .ok()
+            .and_then(|json| serde_json::from_slice::<LocalHashes>(json).ok())
+            .is_some_and(|hashes| hashes.fingerprint.agrees_with(now))
 }
 
 fn enrichment_from_hashes(
@@ -948,6 +1053,9 @@ pub(crate) fn gather_selected_evidence_with_platform(
     platform_hint: Option<&str>,
     no_intro_source: Option<&ImportedNoIntroSource>,
 ) -> Result<SelectedEvidenceReport, String> {
+    if let Some(reason) = plain_refusal(path) {
+        return Err(reason.into());
+    }
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -973,7 +1081,16 @@ pub(crate) fn gather_selected_evidence_with_platform(
     let explanation = fuse_platform_evidence(structural_facts.clone());
 
     let trusted_root = path.parent().unwrap_or(path).to_path_buf();
-    let trusted = TrustedRoots::from_paths([trusted_root.as_path()]);
+    // The fingerprint can be offered to an online lookup, so a linked game
+    // is read only when that is allowed for it (real place in a game folder,
+    // or its link authorised); otherwise the strict read refuses the link.
+    let trusted = if archivefs_core::scan_links::runs_through_link(path)
+        && archivefs_core::scan_links::online_lookup_allowed(path).is_ok()
+    {
+        archivefs_core::scan_links::library_link_roots(path)
+    } else {
+        TrustedRoots::from_paths([trusted_root.as_path()])
+    };
     let (hashes, enrichment) = match hash_file(path, &trusted, None) {
         Ok(hashes) => (Some(hashes), SelectedEvidenceEnrichmentStatus::Complete),
         Err(refusal) => (
@@ -1697,6 +1814,9 @@ fn show_ready_report(
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
     let has_sha1 = report.hashes.is_some();
+    // Whether it may go online is found off this thread; asked ahead so a
+    // click finds the answer ready.
+    let _ = crate::online_permission::online_answer(&report.path);
     match hasheous {
         HasheousState::Idle => {
             if widgets::action_button(
@@ -2262,6 +2382,91 @@ mod tests {
         assert!(matches!(report.no_intro, NoIntroLookupResult::NotImported));
     }
 
+    fn both_passes(row: &Path) -> [Result<SelectedEvidenceReport, String>; 2] {
+        [
+            gather_selected_evidence_fast(row, None),
+            gather_selected_evidence_with_platform(row, None, None),
+        ]
+    }
+
+    /// Owner 2026-12-05: an unavailable link target is refused in plain
+    /// words, not with a raw "could not open <path>" error.
+    #[test]
+    fn a_game_behind_a_link_whose_target_is_gone_is_refused_in_plain_words() {
+        let dir = FixtureDir::new();
+        // A folder link (an extracted game folder kept on another drive)
+        // and a file link, both leading nowhere.
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("Linked Game"))
+            .expect("folder link");
+        std::os::unix::fs::symlink(dir.path().join("gone.iso"), dir.path().join("Game.iso"))
+            .expect("file link");
+        for row in [
+            dir.path().join("Linked Game").join("CUSA00001"),
+            dir.path().join("Game.iso"),
+        ] {
+            for result in both_passes(&row) {
+                let reason = result.expect_err("nothing can be read through a dead link");
+                assert_eq!(
+                    reason,
+                    "The drive or folder this game is on cannot be reached. The drive may not \
+                     be connected, or the folder may have been moved."
+                );
+            }
+        }
+        // The links themselves are left exactly as they were.
+        assert!(dir.path().join("Linked Game").is_symlink());
+        assert!(dir.path().join("Game.iso").is_symlink());
+    }
+
+    /// A file that is not there, a file this account may not read and a link
+    /// that leads back to itself each get their own true sentence: never a
+    /// raw error or a path, and never "missing" or "deleted".
+    #[test]
+    fn a_missing_file_a_refused_file_and_a_link_loop_each_get_a_plain_sentence() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = write_temp_rom("Locked.gb", &gb_family_rom_bytes(0x00));
+        std::os::unix::fs::symlink(dir.path().join("Loop.gb"), dir.path().join("Loop.gb"))
+            .expect("a link to itself");
+        let locked = dir.path().join("Locked.gb");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut cases = vec![
+            (dir.path().join("Absent.gb"), FILE_UNAVAILABLE),
+            (dir.path().join("Loop.gb"), LINK_LEADS_BACK_TO_ITSELF),
+        ];
+        // An administrator account may read anything: nothing to refuse.
+        if std::fs::File::open(&locked).is_err() {
+            cases.push((locked.clone(), NOT_ALLOWED_TO_READ));
+        }
+        for (row, expected) in cases {
+            for result in both_passes(&row) {
+                let reason = result.expect_err("the game cannot be opened");
+                assert_eq!(reason, expected);
+                assert!(!reason.contains("could not open"));
+                assert!(!reason.contains("os error"));
+                assert!(!reason.contains(&*dir.path().to_string_lossy()));
+                assert!(!reason.contains("missing") && !reason.contains("deleted"));
+            }
+        }
+        assert_eq!(
+            FILE_UNAVAILABLE,
+            "This game's file cannot be reached where EmuWiz last saw it. The drive may not be \
+             connected, or the file may have been moved or renamed."
+        );
+        assert_eq!(
+            NOT_ALLOWED_TO_READ,
+            "This game's file or folder is there, but your user account is not allowed to read it."
+        );
+        assert_eq!(
+            LINK_LEADS_BACK_TO_ITSELF,
+            "This game's link leads back to itself, so there is no game file behind it."
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A link that works is not refused.
+        std::os::unix::fs::symlink(&locked, dir.path().join("Linked.gb")).expect("file link");
+        assert!(plain_refusal(&dir.path().join("Linked.gb")).is_none());
+        assert!(plain_refusal(&locked).is_none());
+    }
+
     #[test]
     fn compressed_archive_fast_pass_never_schedules_a_whole_outer_file_hash() {
         let dir = write_temp_rom("God of War II (Test).rar", b"Rar!\x1a\x07\x01\0");
@@ -2300,6 +2505,78 @@ mod tests {
         let result =
             gather_selected_evidence_fast(Path::new("/nonexistent/definitely-not-here.gb"), None);
         assert!(result.is_err());
+    }
+
+    /// A DAT match is decided from these checksums. Rewritten in place to
+    /// the same length with its modification time put back, the file shows
+    /// the same size and time as before; only its change time tells.
+    #[test]
+    fn a_same_length_rewrite_with_its_time_put_back_is_hashed_again() {
+        let dir = write_temp_rom("Rewritten.gb", &gb_rom_bytes());
+        let path = dir.path().join("Rewritten.gb");
+        let first = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        // Unchanged: the held checksums stand, and they are the file's.
+        let again = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        assert_eq!(again.sha1, first.sha1);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before = std::fs::metadata(&path).unwrap();
+        let mut bytes = gb_rom_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+
+        let rewritten = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        assert_ne!(
+            rewritten.sha1, first.sha1,
+            "the checksums of the earlier bytes were handed over for the rewritten file"
+        );
+    }
+
+    #[test]
+    fn held_checksums_stand_only_on_local_disks_and_only_for_the_same_object() {
+        let dir = write_temp_rom("Held.gb", &gb_rom_bytes());
+        let path = dir.path().join("Held.gb");
+        let hashes = compute_selected_evidence_enrichment(&path, None)
+            .expect("enrichment succeeds")
+            .hashes;
+        let held = Ok(serde_json::to_vec(&hashes).unwrap());
+        let now = match crate::storage_gate::watch().stat_waiting(&path, true) {
+            archivefs_core::source_availability::Bounded::Answered(facts) => facts,
+            other => panic!("no facts: {other:?}"),
+        };
+        assert!(held_hashes_still_describe(&held, &now, true));
+        // Storage that cannot show a replaced file: hashed again.
+        assert!(!held_hashes_still_describe(&held, &now, false));
+        // Another object at the same path with the same size and times.
+        let mut other = now;
+        other.inode += 1;
+        assert!(!held_hashes_still_describe(&held, &other, true));
+        // A change time that moved on.
+        let mut touched = now;
+        touched.changed = touched.changed.map(|(seconds, nanos)| (seconds + 1, nanos));
+        assert!(!held_hashes_still_describe(&held, &touched, true));
+        // A refusal is never held as checksums.
+        assert!(!held_hashes_still_describe(
+            &Err("refused".into()),
+            &now,
+            true
+        ));
     }
 
     #[test]

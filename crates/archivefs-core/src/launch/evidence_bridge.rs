@@ -92,6 +92,7 @@ pub(crate) fn is_identity_conferring(kind: IdentityKind) -> bool {
             | IdentityKind::ScummVmGameId
             | IdentityKind::ThreeDoDiscId
             | IdentityKind::PcfxDiscHash
+            | IdentityKind::TosecWholeFileMatch
     )
 }
 
@@ -195,6 +196,7 @@ pub fn launch_platform_id(platform: IdentityPlatform) -> Option<&'static str> {
         IdentityPlatform::AtariLynx => Some("Atari Lynx"),
         IdentityPlatform::AtariJaguar => Some("Atari Jaguar"),
         IdentityPlatform::AtariST => Some("AtariST"),
+        IdentityPlatform::AmstradCpc => Some("Amstrad CPC"),
         IdentityPlatform::Arcade => Some("Arcade"),
         // `report.platform` was never determined at all - there is no
         // platform id to hand `ResolvedIdentity` without inventing one.
@@ -414,7 +416,27 @@ fn resolved_identity_for_platform(
             let sha256 = find_value(resolved, IdentityKind::LooseRomSha256)?;
             Some((platform_id, sha256.to_string(), Vec::new()))
         }
-        IdentityPlatform::AtariST => None,
+        // Atari ST and Amstrad CPC images carry nothing that names their
+        // game: only an exact TOSEC whole-file match of that system's
+        // catalogue resolves them (`GameIdentityReport::apply_tosec_disk_identity`).
+        IdentityPlatform::AtariST => {
+            let key = find_value(resolved, IdentityKind::TosecWholeFileMatch)?;
+            crate::dat::tosec_disk_identity::TosecDiskPlatform::AtariSt
+                .owns_game_key(key)
+                .then(|| {
+                    (
+                        platform_id,
+                        key.to_string(),
+                        vec![VerifiedIdentityFact::AtariStTitle(key.to_string())],
+                    )
+                })
+        }
+        IdentityPlatform::AmstradCpc => {
+            let key = find_value(resolved, IdentityKind::TosecWholeFileMatch)?;
+            crate::dat::tosec_disk_identity::TosecDiskPlatform::AmstradCpc
+                .owns_game_key(key)
+                .then(|| (platform_id, key.to_string(), Vec::new()))
+        }
         IdentityPlatform::Arcade => {
             let machine = find_value(resolved, IdentityKind::MameMachineName)?;
             Some((platform_id, machine.to_string(), Vec::new()))
@@ -635,6 +657,10 @@ pub fn launch_content_ref_for_unmounted(
                 Some(LaunchContentKind::OpticalDisc)
             }
             ArchiveKind::ArcadeSetDirectory => Some(LaunchContentKind::ExtractedArcadeSet),
+            // One extracted disc-game folder (PS3, PS4): handed to its
+            // emulator whole, as the folder it is. A content-shape hint
+            // only; the adapter still verifies the game inside.
+            ArchiveKind::GameDirectory => Some(LaunchContentKind::OpticalDisc),
             // `DirectGameImage` covers more than one real platform/format;
             // this bridge does not know which without guessing.
             _ => None,

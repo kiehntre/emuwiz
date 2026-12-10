@@ -389,7 +389,8 @@ impl std::error::Error for ParseError {}
 
 /// The help text shown by `help`.
 pub const HELP: &str = "\
-Commands (the game is paused whenever memory is read):
+Commands (each step reads the game's memory once: where the emulator can pause, the game is
+paused for that moment; otherwise it keeps running and a capture of its memory is taken):
   start <type> unknown      begin a search when you don't know the value
   start <type> exact <n>    begin a search for places holding n
   same                      keep places that did not change

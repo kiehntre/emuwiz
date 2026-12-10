@@ -43,10 +43,17 @@ pub(crate) enum OverridableEmulator {
     DuckStation,
     Xemu,
     Dolphin,
+    /// Executable only: the Xenia program (for example an AppImage) that a
+    /// standard `<data home>/Xenia` profile is started with. Xenia is never
+    /// searched for by name.
+    Xenia,
+    /// Executable only: a Stella program kept outside `PATH` (for example a
+    /// custom build). Stella has no configuration folder EmuWiz needs.
+    Stella,
 }
 
 impl OverridableEmulator {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Mame,
         Self::ShadPs4,
         Self::Pcsx2,
@@ -55,6 +62,8 @@ impl OverridableEmulator {
         Self::DuckStation,
         Self::Xemu,
         Self::Dolphin,
+        Self::Xenia,
+        Self::Stella,
     ];
 
     /// The `LAUNCH_COMPATIBILITY`/`EmulatorSetupCandidate` adapter id this
@@ -70,6 +79,8 @@ impl OverridableEmulator {
             Self::DuckStation => "duckstation",
             Self::Xemu => "xemu",
             Self::Dolphin => "dolphin",
+            Self::Xenia => "xenia",
+            Self::Stella => "stella",
         }
     }
 
@@ -94,7 +105,10 @@ impl OverridableEmulator {
     /// which must come from an already-known configuration, never a blind
     /// user pick).
     pub(crate) fn supports_configuration_folder_override(self) -> bool {
-        !matches!(self, Self::Pcsx2 | Self::ShadPs4)
+        !matches!(
+            self,
+            Self::Pcsx2 | Self::ShadPs4 | Self::Xenia | Self::Stella
+        )
     }
 
     fn executable_override_file_name(self) -> Option<&'static str> {
@@ -106,13 +120,15 @@ impl OverridableEmulator {
             Self::Ppsspp => Some("ppsspp_executable_override.txt"),
             Self::DuckStation => Some("duckstation_executable_override.txt"),
             Self::Xemu => Some("xemu_executable_override.txt"),
+            Self::Xenia => Some("xenia_executable_override.txt"),
+            Self::Stella => Some("stella_executable_override.txt"),
             Self::Dolphin => None,
         }
     }
 
     fn configuration_folder_override_file_name(self) -> Option<&'static str> {
         match self {
-            Self::Mame | Self::ShadPs4 => None,
+            Self::Mame | Self::ShadPs4 | Self::Xenia | Self::Stella => None,
             Self::Pcsx2 => None,
             Self::Rpcs3 => Some("rpcs3_configuration_folder_override.txt"),
             Self::Ppsspp => Some("ppsspp_configuration_folder_override.txt"),
@@ -139,6 +155,8 @@ pub(crate) struct EmulatorPathOverrides {
     pub(crate) xemu_executable: Option<PathBuf>,
     pub(crate) xemu_configuration_folder: Option<PathBuf>,
     pub(crate) dolphin_configuration_folder: Option<PathBuf>,
+    pub(crate) xenia_executable: Option<PathBuf>,
+    pub(crate) stella_executable: Option<PathBuf>,
 }
 
 impl EmulatorPathOverrides {
@@ -167,13 +185,18 @@ impl EmulatorPathOverrides {
             OverridableEmulator::Ppsspp => self.ppsspp_executable.as_deref(),
             OverridableEmulator::DuckStation => self.duckstation_executable.as_deref(),
             OverridableEmulator::Xemu => self.xemu_executable.as_deref(),
+            OverridableEmulator::Xenia => self.xenia_executable.as_deref(),
+            OverridableEmulator::Stella => self.stella_executable.as_deref(),
             OverridableEmulator::Dolphin => None,
         }
     }
 
     pub(crate) fn configuration_folder(&self, emulator: OverridableEmulator) -> Option<&Path> {
         match emulator {
-            OverridableEmulator::Mame | OverridableEmulator::ShadPs4 => None,
+            OverridableEmulator::Mame
+            | OverridableEmulator::ShadPs4
+            | OverridableEmulator::Xenia
+            | OverridableEmulator::Stella => None,
             OverridableEmulator::Pcsx2 => None,
             OverridableEmulator::Rpcs3 => self.rpcs3_configuration_folder.as_deref(),
             OverridableEmulator::Ppsspp => self.ppsspp_configuration_folder.as_deref(),
@@ -192,6 +215,8 @@ impl EmulatorPathOverrides {
             OverridableEmulator::Ppsspp => self.ppsspp_executable = value,
             OverridableEmulator::DuckStation => self.duckstation_executable = value,
             OverridableEmulator::Xemu => self.xemu_executable = value,
+            OverridableEmulator::Xenia => self.xenia_executable = value,
+            OverridableEmulator::Stella => self.stella_executable = value,
             OverridableEmulator::Dolphin => {}
         }
     }
@@ -202,7 +227,10 @@ impl EmulatorPathOverrides {
         value: Option<PathBuf>,
     ) {
         match emulator {
-            OverridableEmulator::Mame | OverridableEmulator::ShadPs4 => {}
+            OverridableEmulator::Mame
+            | OverridableEmulator::ShadPs4
+            | OverridableEmulator::Xenia
+            | OverridableEmulator::Stella => {}
             OverridableEmulator::Pcsx2 => {}
             OverridableEmulator::Rpcs3 => self.rpcs3_configuration_folder = value,
             OverridableEmulator::Ppsspp => self.ppsspp_configuration_folder = value,
@@ -256,6 +284,7 @@ impl EmulatorPathOverrides {
             xemu_configuration_root: self.xemu_configuration_folder.clone(),
             rpcs3_executable: self.rpcs3_executable.clone(),
             rpcs3_configuration_root: self.rpcs3_configuration_folder.clone(),
+            xenia_executable: self.xenia_executable.clone(),
         }
     }
 }
@@ -263,7 +292,20 @@ impl EmulatorPathOverrides {
 fn load_executable_override(emulator: OverridableEmulator) -> Option<PathBuf> {
     let file_name = emulator.executable_override_file_name()?;
     let path = archivefs_core::app_dirs::config_path(file_name).ok()?;
+    if emulator == OverridableEmulator::Xenia {
+        return load_plain_override_at(&path);
+    }
     load_override_at(&path)
+}
+
+/// [`load_override_at`] for a choice that decides which program is started
+/// with nothing else to vouch for it: the note itself must be a regular
+/// file. A link in its place is not followed and counts as no choice.
+fn load_plain_override_at(path: &Path) -> Option<PathBuf> {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file())
+        .then(|| load_override_at(path))
+        .flatten()
 }
 
 fn load_configuration_folder_override(emulator: OverridableEmulator) -> Option<PathBuf> {
@@ -399,6 +441,48 @@ mod tests {
         assert!(!OverridableEmulator::Dolphin.supports_executable_override());
         assert_eq!(
             OverridableEmulator::Dolphin.executable_override_file_name(),
+            None
+        );
+    }
+
+    #[test]
+    fn xenia_has_a_chosen_program_and_no_folder_channel() {
+        let xenia = OverridableEmulator::Xenia;
+        assert_eq!(OverridableEmulator::from_adapter_id("xenia"), Some(xenia));
+        assert!(xenia.supports_executable_override());
+        assert!(!xenia.supports_configuration_folder_override());
+        assert_eq!(
+            xenia.executable_override_file_name(),
+            Some("xenia_executable_override.txt")
+        );
+        let mut overrides = EmulatorPathOverrides::default();
+        overrides.set_executable_in_memory(xenia, Some("/apps/Xenia.AppImage".into()));
+        assert_eq!(
+            overrides.executable(xenia),
+            Some(Path::new("/apps/Xenia.AppImage"))
+        );
+        assert_eq!(
+            overrides.as_core_overrides().xenia_executable.as_deref(),
+            Some(Path::new("/apps/Xenia.AppImage"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_place_of_the_xenia_choice_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("xenia_executable_override.txt");
+        save_override_at(&note, Some(Path::new("/apps/Xenia.AppImage")));
+        assert_eq!(
+            load_plain_override_at(&note),
+            Some(PathBuf::from("/apps/Xenia.AppImage"))
+        );
+        // The same note reached through a link counts as no choice.
+        let link = dir.path().join("linked-choice.txt");
+        std::os::unix::fs::symlink(&note, &link).unwrap();
+        assert_eq!(load_plain_override_at(&link), None);
+        assert_eq!(
+            load_plain_override_at(&dir.path().join("missing.txt")),
             None
         );
     }

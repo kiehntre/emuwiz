@@ -15,7 +15,7 @@ use crate::launch::planning::CanonicalIdentityStatus;
 use crate::launch::process_spawn::{
     self, CapturedFileIdentity, PreparedProcessCommand, WatchedProcess,
 };
-use crate::launch::stella_command::{STELLA_SUPPORTED_PLATFORM_ID, direct_atari2600_extension};
+use crate::launch::stella_command::STELLA_SUPPORTED_PLATFORM_ID;
 use crate::patch_manager::{
     StellaProfileDiscoveryRoots, discover_stella_profiles, resolve_stella_native_launch_binding,
 };
@@ -70,11 +70,12 @@ fn file(path: &Path) -> Result<CapturedFileIdentity, StellaLaunchPreflightError>
             e.to_string(),
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(error(
-            StellaLaunchPreflightErrorKind::ContentIsSymlink,
-            "selected content is a symlink",
-        ));
+    // A library link (the file, or a followed folder above it): bound to
+    // the opened target through the shared link gate; the emulator is still
+    // given the row path.
+    if let Some(linked) = crate::launch::linked_content::linked_file_identity(path) {
+        return linked
+            .map_err(|detail| error(StellaLaunchPreflightErrorKind::ContentIsSymlink, detail));
     }
     if !meta.is_file() {
         return Err(error(
@@ -103,18 +104,11 @@ pub fn preflight_stella_launch(
         ));
     }
     if request.expected_platform_id != STELLA_SUPPORTED_PLATFORM_ID
-        || !direct_atari2600_extension(&request.selected_content_path)
+        || !crate::launch::stella_command::stella_accepts_content(&request.selected_content_path)
     {
         return Err(error(
             StellaLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "native Stella accepts only direct .a26 Atari 2600 content",
-        ));
-    }
-    if crate::archive_kind(&request.selected_content_path).is_some_and(|kind| kind.is_mount_input())
-    {
-        return Err(error(
-            StellaLaunchPreflightErrorKind::ContentFormatUnsupported,
-            "content path is an outer archive/mount-input path, not direct content",
+            "native Stella accepts only an Atari 2600 cartridge file (.a26, .bin, .rom) or a ZIP of one",
         ));
     }
     if file(&request.selected_content_path)? != request.content_identity {
@@ -288,6 +282,50 @@ mod tests {
     }
 
     #[test]
+    fn a_library_link_to_the_game_launches_through_the_link_path() {
+        let fx = fixture();
+        let library = fx._dir.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library
+            .join("Linked Game")
+            .with_extension(fx.rom.extension().unwrap());
+        std::os::unix::fs::symlink(&fx.rom, &link).unwrap();
+        let before = fs::read(&fx.rom).unwrap();
+        let mut req = request(&fx);
+        req.selected_content_path = link.clone();
+        req.content_identity = crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable");
+        let command =
+            preflight_stella_launch(&req, &fx.roots, &identity("Atari2600", "a26sha")).unwrap();
+        // The emulator is given the row (link) path, so anything it names
+        // after the game keeps the library name; the original is untouched.
+        assert_eq!(
+            command.arguments.last(),
+            Some(&link.clone().into_os_string())
+        );
+        assert_eq!(fs::read(&fx.rom).unwrap(), before);
+        // The link now leads to another file: refused.
+        let other = fx
+            ._dir
+            .path()
+            .join("Other")
+            .with_extension(fx.rom.extension().unwrap());
+        fs::write(&other, b"other-bytes").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(
+            preflight_stella_launch(&req, &fx.roots, &identity("Atari2600", "a26sha")).is_err()
+        );
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&other).unwrap();
+        let error =
+            preflight_stella_launch(&req, &fx.roots, &identity("Atari2600", "a26sha")).unwrap_err();
+        assert_eq!(error.kind, StellaLaunchPreflightErrorKind::ContentIsSymlink);
+        assert!(error.detail.contains("not there"), "{}", error.detail);
+    }
+
+    #[test]
     fn ready_request_produces_the_exact_argv_no_separator() {
         let fx = fixture();
         let command =
@@ -314,7 +352,7 @@ mod tests {
     #[test]
     fn unsupported_extension_is_refused() {
         let fx = fixture();
-        let bin = fx.rom.with_extension("bin");
+        let bin = fx.rom.with_extension("nes");
         fs::write(&bin, b"cart").unwrap();
         let mut req = request(&fx);
         req.selected_content_path = bin.clone();

@@ -17,14 +17,16 @@
 use super::save_snapshots::{SnapshotTarget, format_unix_seconds};
 use archivefs_core::save_library::state_origin;
 use archivefs_core::save_snapshots::{
-    SaveArtifactType, SaveQuiescenceRequirement, SaveRestoreApplyOptions, SaveRestorePreflight,
-    SaveRestoreReceipt, SaveSnapshot, SaveTargetBinding, StateCompatibility, StateRestoreGate,
-    build_single_file_restore_preflight, build_state_restore_preflight,
+    NewerProgressKeep, SaveArtifactType, SaveQuiescenceRequirement, SaveRestoreApplyOptions,
+    SaveRestorePreflight, SaveRestoreReceipt, SaveSnapshot, SaveTargetBinding, StateCompatibility,
+    StateRestoreGate, build_single_file_restore_preflight, build_state_restore_preflight,
     history::restore_quiescence,
     list_single_file_restore_receipts,
     single_file_guard::{
         restore_single_file_guarded, restore_state_guarded, undo_single_file_guarded,
+        undo_single_file_keeping_newer_guarded,
     },
+    single_file_restore_undone,
     tree_restore::safety::QuiescenceProvider,
     verify_snapshot,
 };
@@ -102,6 +104,12 @@ pub(super) enum Flow {
     #[default]
     Idle,
     Confirm(Box<Preview>),
+    /// The save was played since the restore: Undo would replace that newer
+    /// progress, so it is explained and asked for by name first.
+    ConfirmNewer {
+        receipt: Box<SaveRestoreReceipt>,
+        target: Box<SnapshotTarget>,
+    },
     Done {
         receipt: Box<SaveRestoreReceipt>,
         target: Box<SnapshotTarget>,
@@ -115,6 +123,7 @@ impl Flow {
         match self {
             Self::Idle => None,
             Self::Confirm(preview) => Some(&preview.target.location.path),
+            Self::ConfirmNewer { target, .. } => Some(&target.location.path),
             Self::Done { target, .. } => Some(&target.location.path),
         }
     }
@@ -131,6 +140,10 @@ pub(super) struct State {
     pub(super) owner_ack: bool,
     /// (save path, success, message) for the last action.
     pub(super) feedback: Option<(PathBuf, bool, String)>,
+    /// Multi-disc carry-overs that can still be undone, and when they were
+    /// last read (see [`show_carried`]).
+    carried: Vec<SaveRestoreReceipt>,
+    carried_read: Option<std::time::Instant>,
 }
 
 impl State {
@@ -174,6 +187,13 @@ pub(super) enum Job {
         receipt: Box<SaveRestoreReceipt>,
         target: Box<SnapshotTarget>,
     },
+    /// Undo of a restore whose save was played since: the newer progress is
+    /// kept (verified) first. Only started from [`Flow::ConfirmNewer`].
+    UndoKeepingNewer {
+        receipt: Box<SaveRestoreReceipt>,
+        target: Box<SnapshotTarget>,
+        dirs: Dirs,
+    },
 }
 
 pub(super) enum Outcome {
@@ -186,6 +206,13 @@ pub(super) enum Outcome {
         receipt: Box<SaveRestoreReceipt>,
         target: Box<SnapshotTarget>,
         result: Result<bool, String>,
+    },
+    /// (a program may have opened the save meanwhile, where the newer
+    /// progress was kept)
+    UndoneKeepingNewer {
+        receipt: Box<SaveRestoreReceipt>,
+        target: Box<SnapshotTarget>,
+        result: Result<(bool, Option<PathBuf>), String>,
     },
 }
 
@@ -220,6 +247,18 @@ pub(super) fn run_with(job: Job, observer: &dyn QuiescenceProvider) -> Outcome {
         Job::Undo { receipt, target } => {
             let result = undo(&receipt, &target, observer);
             Outcome::Undone {
+                receipt,
+                target,
+                result,
+            }
+        }
+        Job::UndoKeepingNewer {
+            receipt,
+            target,
+            dirs,
+        } => {
+            let result = undo_keeping_newer(&receipt, &target, &dirs, observer);
+            Outcome::UndoneKeepingNewer {
                 receipt,
                 target,
                 result,
@@ -336,6 +375,21 @@ fn undo(
         .map_err(|error| format!("Undo did not change the save. {}", explain(&error)))
 }
 
+fn undo_keeping_newer(
+    receipt: &SaveRestoreReceipt,
+    target: &SnapshotTarget,
+    dirs: &Dirs,
+    observer: &dyn QuiescenceProvider,
+) -> Result<(bool, Option<PathBuf>), String> {
+    let keep = NewerProgressKeep {
+        backup_root: dirs.backup_root.clone(),
+        now_unix_seconds: now(),
+    };
+    undo_single_file_keeping_newer_guarded(receipt, target.emulator, observer, &keep)
+        .map(|done| (done.opened_during_undo, done.newer_progress_kept))
+        .map_err(|error| format!("Undo did not change the save. {}", explain(&error)))
+}
+
 fn explain(error: &archivefs_core::save_snapshots::SaveRestoreError) -> String {
     use archivefs_core::save_snapshots::{SaveRestoreError, SaveRestoreRefusal};
     match error {
@@ -347,15 +401,8 @@ fn explain(error: &archivefs_core::save_snapshots::SaveRestoreError) -> String {
     }
 }
 
-/// Newest receipt for `path` that is still undoable: it targets exactly this
-/// file and the file still holds the bytes that restore published. Receipts
-/// that do not match (for example one left by a restore that never published)
-/// are skipped, so they cannot hide an earlier valid Undo.
-pub(super) fn undoable_receipt(
-    receipt_root: &Path,
-    backup_root: &Path,
-    path: &Path,
-) -> Option<Box<SaveRestoreReceipt>> {
+/// SHA-256 of the save as it is now: a regular file of a sane size.
+fn live_sha256(path: &Path) -> Option<String> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 64 * 1024 * 1024
     {
@@ -371,11 +418,47 @@ pub(super) fn undoable_receipt(
         }
         hasher.update(&buffer[..count]);
     }
-    let hash: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// The newest restore of `path`, when the save has been played since it: not
+/// yet undone, and the file no longer holds the bytes it published. Undoing
+/// it replaces that newer progress, so the page offers it only through the
+/// explained, explicit step (never the plain Undo). Only the newest restore
+/// of the file counts: an older one is never offered over a later one.
+pub(super) fn played_since_receipt(
+    receipt_root: &Path,
+    backup_root: &Path,
+    path: &Path,
+) -> Option<Box<SaveRestoreReceipt>> {
+    let hash = live_sha256(path)?;
+    list_single_file_restore_receipts(receipt_root, backup_root)
+        .into_iter()
+        .find(|receipt| receipt.target_binding.target_path == path)
+        .filter(|receipt| {
+            receipt.rollback_eligible
+                && !single_file_restore_undone(receipt)
+                && receipt.post_restore_actual_sha256 != hash
+        })
+        .map(Box::new)
+}
+
+/// Newest receipt for `path` that is still undoable: it targets exactly this
+/// file and the file still holds the bytes that restore published. Receipts
+/// that do not match (for example one left by a restore that never published)
+/// are skipped, so they cannot hide an earlier valid Undo.
+pub(super) fn undoable_receipt(
+    receipt_root: &Path,
+    backup_root: &Path,
+    path: &Path,
+) -> Option<Box<SaveRestoreReceipt>> {
+    let hash = live_sha256(path)?;
     list_single_file_restore_receipts(receipt_root, backup_root)
         .into_iter()
         .find(|receipt| {
@@ -468,6 +551,46 @@ pub(super) fn receive(app: &mut super::App, id: u64, outcome: Outcome) -> (Strin
                 (error, false)
             }
         },
+        Outcome::UndoneKeepingNewer {
+            receipt,
+            target,
+            result,
+        } => match result {
+            Ok((opened, kept)) => {
+                let kept_note = kept
+                    .map(|path| {
+                        format!(
+                            " The progress you made since the restore is kept, verified, in {}.",
+                            path.display()
+                        )
+                    })
+                    .unwrap_or_default();
+                let message = if opened {
+                    format!(
+                        "The save from before the restore was put back, but a program may have opened it meanwhile. Check the save before playing.{kept_note}"
+                    )
+                } else {
+                    format!(
+                        "Undo complete: the save you had before the restore is back and verified.{kept_note}"
+                    )
+                };
+                state.feedback = Some((target.location.path.clone(), !opened, message.clone()));
+                state.flow = Flow::Done {
+                    receipt,
+                    target,
+                    opened_during: opened,
+                    undone: true,
+                };
+                (message, !opened)
+            }
+            Err(error) => {
+                // Nothing was changed: the page offers the step again from
+                // the re-read save, never a plain Undo that would refuse.
+                state.feedback = Some((target.location.path.clone(), false, error.clone()));
+                state.flow = Flow::Idle;
+                (error, false)
+            }
+        },
     }
 }
 
@@ -478,7 +601,7 @@ pub(super) fn job_failed(app: &mut super::App, error: &str) {
     let state = &mut app.saves_states.single_file;
     state.job = None;
     if let Some(path) = state.flow.path().map(Path::to_path_buf) {
-        if matches!(state.flow, Flow::Confirm(_)) {
+        if matches!(state.flow, Flow::Confirm(_) | Flow::ConfirmNewer { .. }) {
             state.flow = Flow::Idle;
         }
         state.feedback = Some((
@@ -569,7 +692,7 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 }
                 match &preview.state {
                     Some(StateCompatibility::Verified) => {
-                        ui.label("Save state: EmuWiz recorded it being made for this game with the RetroArch build and core EmuWiz last started this game with, and neither has changed since.");
+                        ui.label("Save state: a state with this game's file name was written while EmuWiz ran this game, with the RetroArch build and core EmuWiz last started this game with, and neither has changed since. The file name is a likely match, not proof that it is this game's.");
                     }
                     Some(StateCompatibility::Unknown(reason)) => {
                         ui.colored_label(
@@ -618,6 +741,38 @@ pub(super) fn show_flow(ui: &mut egui::Ui, app: &mut super::App, path: &Path) {
                 app.start_single_file_restore("Restoring a save", Job::Apply { preview, dirs });
             }
         }
+        Flow::ConfirmNewer { receipt, target } => {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong("Undo this restore and replace the progress made since?");
+                ui.label(format!("Save file: {}", target.location.path.display()));
+                ui.colored_label(
+                    crate::ui::theme::warning(ui),
+                    "You have played this game since the restore, so this save now holds progress the restore did not put there. Undo puts back the save you had before the restore, and that newer progress is replaced.",
+                );
+                ui.label("First, EmuWiz copies the save as it is now to a verified backup in its restore-backups folder. If that copy cannot be made and checked, nothing is changed. The save is checked again immediately before it is replaced.");
+                ui.weak("EmuWiz refuses if RetroArch is running or the save is open. Nothing happens until you confirm.");
+                ui.horizontal_wrapped(|ui| {
+                    confirm = ui
+                        .add_enabled(!busy, egui::Button::new("Undo and keep my newer progress"))
+                        .clicked();
+                    cancel = ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked();
+                });
+            });
+            if cancel {
+                app.saves_states.single_file.flow = Flow::Idle;
+            } else if confirm && let Some(dirs) = app.saves_states.single_file.dirs() {
+                app.start_single_file_restore(
+                    "Undoing a save restore and keeping newer progress",
+                    Job::UndoKeepingNewer {
+                        receipt,
+                        target,
+                        dirs,
+                    },
+                );
+            }
+        }
         Flow::Done {
             receipt,
             target,
@@ -656,3 +811,113 @@ pub(super) fn confirm_text(state: Option<&StateCompatibility>) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+/// Snapshot ids of multi-disc carry-overs
+/// (`archivefs_core::launch::multidisc_saves::carry_over`).
+const CARRIED_PREFIX: &str = "carried-";
+
+/// The newest undoable carry-over for each playlist save: its file still
+/// holds the bytes the carry-over published.
+pub(super) fn carried_receipts(receipt_root: &Path, backup_root: &Path) -> Vec<SaveRestoreReceipt> {
+    let mut seen = std::collections::BTreeSet::new();
+    list_single_file_restore_receipts(receipt_root, backup_root)
+        .into_iter()
+        .filter(|receipt| receipt.snapshot_id.starts_with(CARRIED_PREFIX))
+        .filter(|receipt| seen.insert(receipt.target_binding.target_path.clone()))
+        .filter_map(|receipt| {
+            let path = receipt.target_binding.target_path.clone();
+            undoable_receipt(receipt_root, backup_root, &path)
+                .filter(|undoable| undoable.transaction_id == receipt.transaction_id)
+                .map(|undoable| *undoable)
+        })
+        .collect()
+}
+
+/// The Saves page's list of multi-disc saves carried over at Play, each with
+/// its Undo (owner 2026-12-06: "Ensure its Undo appears on the Saves page").
+/// Read again at most every few seconds and after each restore job.
+pub(super) fn show_carried(ui: &mut egui::Ui, app: &mut super::App) {
+    let state = &mut app.saves_states.single_file;
+    let stale = state
+        .carried_read
+        .is_none_or(|read| read.elapsed() > std::time::Duration::from_secs(3));
+    if stale && state.job.is_none() {
+        state.carried_read = Some(std::time::Instant::now());
+        state.carried = state
+            .dirs()
+            .map(|dirs| carried_receipts(&dirs.receipt_root, &dirs.backup_root))
+            .unwrap_or_default();
+    }
+    if state.carried.is_empty() {
+        return;
+    }
+    let busy = state.job.is_some();
+    let carried = state.carried.clone();
+    let mut undo = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.strong("Multi-disc saves carried over");
+        ui.small("Saves you chose at Play for a multi-disc game, copied to the name its playlist uses. The save you picked was not changed.");
+        for receipt in &carried {
+            let path = &receipt.target_binding.target_path;
+            ui.horizontal_wrapped(|ui| {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.label(format!(
+                    "{name} · carried over {}",
+                    format_unix_seconds(receipt.applied_unix_seconds)
+                ));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Undo carry-over"))
+                    .on_hover_text(if receipt.target_was_missing {
+                        "Takes the copied save away again; there was no save under this name before."
+                    } else {
+                        "Puts back the save that was under this name before the carry-over."
+                    })
+                    .clicked()
+                {
+                    undo = Some(Box::new(receipt.clone()));
+                }
+            });
+            show_flow(ui, app, path);
+        }
+    });
+    if let Some(receipt) = undo {
+        let target = carried_target(&receipt);
+        app.saves_states.single_file.carried_read = None;
+        app.start_single_file_restore(
+            "Undoing a save carry-over",
+            Job::Undo {
+                receipt,
+                target: Box::new(target),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn carried_target_for_tests(receipt: &SaveRestoreReceipt) -> SnapshotTarget {
+    carried_target(receipt)
+}
+
+/// The restore target a carry-over wrote: RetroArch battery save at the
+/// playlist's save name.
+fn carried_target(receipt: &SaveRestoreReceipt) -> SnapshotTarget {
+    use archivefs_core::persistent_state_inventory::StateEmulator;
+    use archivefs_core::save_snapshots::{SaveLocation, SaveProvenance};
+    let binding = &receipt.target_binding;
+    SnapshotTarget {
+        location: SaveLocation {
+            path: binding.target_path.clone(),
+            emulator: binding.emulator.clone(),
+            profile: binding.profile.clone(),
+            artifact_type: SaveArtifactType::Sram,
+            provenance: SaveProvenance::EmulatorProfile,
+        },
+        emulator: StateEmulator::RetroArch,
+        game_identity: binding.game_identity.clone().unwrap_or_default(),
+        platform: String::new(),
+        owner_unproven: false,
+    }
+}

@@ -71,7 +71,7 @@ fn opening_the_page_checks_nothing_and_changes_nothing() {
         text.contains("3 catalogues haven\u{2019}t had their system checked yet"),
         "{text}"
     );
-    assert!(text.contains("Check catalogues"), "{text}");
+    assert!(text.contains("Check catalogues and find systems"), "{text}");
     assert!(!text.contains("Apply all safe matches"), "{text}");
     assert_eq!(std::fs::read(&config).unwrap(), before);
     assert!(
@@ -90,7 +90,7 @@ fn checking_then_applying_sets_only_the_safe_match_and_undo_reverts_it() {
     let mut state = page(dir.path());
     let mut ui = DatSourcesPageUi::default();
 
-    let action = click(&state.view(), &mut ui, "Check catalogues");
+    let action = click(&state.view(), &mut ui, "Check catalogues and find systems");
     assert_eq!(action, DatSourcesPageAction::ValidateAll);
     state.apply(action);
     finish(&mut state);
@@ -115,14 +115,18 @@ fn checking_then_applying_sets_only_the_safe_match_and_undo_reverts_it() {
         text.contains("1 catalogue can\u{2019}t be used to check single games"),
         "{text}"
     );
-    assert!(text.contains("Review 1 safe match"), "{text}");
+    assert!(
+        text.contains("Checked your catalogues. 1 can be set automatically"),
+        "{text}"
+    );
+    // The check leads straight to the preview: no separate hidden step.
+    assert!(text.contains("These systems will be set"), "{text}");
     // Plain English: no internal source IDs.
     assert!(
         !text.contains("src-165") && !text.contains("src-170"),
         "{text}"
     );
 
-    ui.simple.recognition.preview_open = true;
     let text = render(&view, &mut ui).join("\n");
     assert!(
         text.contains("No-Intro: Nintendo - Game Boy Color \u{2192} Nintendo Game Boy Color"),
@@ -473,7 +477,8 @@ fn a_non_redump_catalogue_is_shown_for_review_and_only_set_by_a_person() {
         ),
         "{text}"
     );
-    assert!(text.contains("Review 1 safe match"), "{text}");
+    // The check opens the preview itself; the Review button only returns after Cancel.
+    assert!(text.contains("These systems will be set"), "{text}");
     // Excluded from Apply all safe matches.
     assert_eq!(
         view.recognition
@@ -594,4 +599,70 @@ fn undo_leaves_a_system_changed_since_as_unrecorded_in_the_page_too() {
     assert_eq!(draft.recognition_receipt, None);
     assert_eq!(draft.platform_provenance(), PlatformProvenance::Unrecorded);
     assert_eq!(state.draft.get("src-b").unwrap().platform, None);
+}
+
+fn mame_setup(root: &Path) -> PathBuf {
+    let mut registry = DatSourceRegistry::new();
+    let path = root.join("mame.dat");
+    std::fs::write(
+        &path,
+        r#"<?xml version="1.0"?><mame build="0.174"><machine name="pacman"><rom name="a.bin" size="4" crc="d87f7e0c"/></machine></mame>"#,
+    )
+    .unwrap();
+    registry
+        .add(DatSourceEntry::new(
+            "mame-1".to_string(),
+            "MAME 0.174 Arcade".to_string(),
+            path,
+            DatSourceKind::File,
+        ))
+        .unwrap();
+    let config = root.join("dat_sources.toml");
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+    config
+}
+
+#[test]
+fn one_guided_step_checks_assigns_arcade_and_keeps_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = mame_setup(dir.path());
+    let mut state = page(dir.path());
+    // Fresh profile: a MAME catalogue is installed but never checked.
+    assert_eq!(
+        super::super::arcade_setup_state(&state.view()),
+        super::super::ArcadeSetupState::NeedsCheck
+    );
+
+    state.apply(DatSourcesPageAction::SetUpArcadeVerification);
+    finish(&mut state);
+
+    // Assigned the Arcade system, journaled with a receipt Undo can use.
+    assert_eq!(
+        saved_platforms(&config),
+        vec![("mame-1".into(), Some("Arcade".into()), true)]
+    );
+    // The check result was saved with it: a fresh page load (a new session)
+    // sees a checked catalogue, not "needs checking".
+    let reloaded = page(dir.path());
+    assert_eq!(
+        super::super::arcade_setup_state(&reloaded.view()),
+        super::super::ArcadeSetupState::Ready
+    );
+    assert!(state.view().recognition.undo.is_some(), "Undo is offered");
+    let text = render(&state.view(), &mut DatSourcesPageUi::default()).join("\n");
+    assert!(
+        text.contains("Arcade catalogues checked and saved"),
+        "{text}"
+    );
+}
+
+#[test]
+fn without_any_mame_catalogue_the_state_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path(), CATALOGUES);
+    let state = page(dir.path());
+    assert_eq!(
+        super::super::arcade_setup_state(&state.view()),
+        super::super::ArcadeSetupState::NoCatalogue
+    );
 }

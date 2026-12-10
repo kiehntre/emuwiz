@@ -346,6 +346,64 @@ impl GambatteHwmode {
 pub enum CoreOption {
     FuseMachine(FuseMachine),
     GambatteHwmode(GambatteHwmode),
+    /// An N64 (ParaLLEl) setting, for Museum exploration sessions only.
+    ParallelN64(ParallelN64),
+}
+
+/// The fixed ParaLLEl N64 settings Museum exploration may use: each is one
+/// exact name and value, nothing else (no free text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParallelN64 {
+    GfxAngrylion,
+    RspCxd4,
+    CpuDynamicRecompiler,
+    Screen320x240,
+    AccuracyLow,
+    FramerateOriginal,
+    SaveTypeNone,
+    SaveTypeFlash,
+    Pak1Memory,
+}
+
+impl ParallelN64 {
+    pub const ALL: [Self; 9] = [
+        Self::GfxAngrylion,
+        Self::RspCxd4,
+        Self::CpuDynamicRecompiler,
+        Self::Screen320x240,
+        Self::AccuracyLow,
+        Self::FramerateOriginal,
+        Self::SaveTypeNone,
+        Self::SaveTypeFlash,
+        Self::Pak1Memory,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::GfxAngrylion => "parallel-n64-gfxplugin",
+            Self::RspCxd4 => "parallel-n64-rspplugin",
+            Self::CpuDynamicRecompiler => "parallel-n64-cpucore",
+            Self::Screen320x240 => "parallel-n64-screensize",
+            Self::AccuracyLow => "parallel-n64-gfxplugin-accuracy",
+            Self::FramerateOriginal => "parallel-n64-framerate",
+            Self::SaveTypeNone | Self::SaveTypeFlash => "parallel-n64-OverrideSaveType",
+            Self::Pak1Memory => "parallel-n64-pak1",
+        }
+    }
+
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::GfxAngrylion => "angrylion",
+            Self::RspCxd4 => "cxd4",
+            Self::CpuDynamicRecompiler => "dynamic_recompiler",
+            Self::Screen320x240 => "320x240",
+            Self::AccuracyLow => "low",
+            Self::FramerateOriginal => "original",
+            Self::SaveTypeNone => "None",
+            Self::SaveTypeFlash => "Flash",
+            Self::Pak1Memory => "memory",
+        }
+    }
 }
 
 impl CoreOption {
@@ -353,6 +411,7 @@ impl CoreOption {
         match self {
             Self::FuseMachine(_) => "fuse_machine",
             Self::GambatteHwmode(_) => "gambatte_gb_hwmode",
+            Self::ParallelN64(o) => o.name(),
         }
     }
 
@@ -360,6 +419,7 @@ impl CoreOption {
         match self {
             Self::FuseMachine(m) => m.value(),
             Self::GambatteHwmode(m) => m.value(),
+            Self::ParallelN64(o) => o.value(),
         }
     }
 
@@ -388,9 +448,14 @@ impl CoreOption {
                         GambatteHwmode::ALL.map(GambatteHwmode::value).join(", ")
                     )
                 }),
+            _ if name.starts_with("parallel-n64-") => ParallelN64::ALL
+                .into_iter()
+                .find(|o| o.name() == name && o.value() == value)
+                .map(Self::ParallelN64)
+                .ok_or_else(|| format!("core option {name}={value:?} is not on the N64 list")),
             _ => Err(format!(
                 "core option {name:?} is not one the finder may set (allowed: fuse_machine, \
-                 gambatte_gb_hwmode)"
+                 gambatte_gb_hwmode, and the fixed N64 settings of Museum exploration)"
             )),
         }
     }
@@ -1881,7 +1946,8 @@ impl FinderSession {
     }
 
     /// Stage A: binds a CORE_RAM session (read only). The memory was verified
-    /// when the session started (R1) and must be exactly the measured set;
+    /// when the session started (R1): the measured work memory first, then
+    /// only save RAM, which is never written;
     /// the running program, the mapped core and the core file must be the
     /// measured ones (M1); the game must be the session's own copy (system,
     /// CRC of the file) and on the machine's positive list (N1).
@@ -1891,15 +1957,10 @@ impl FinderSession {
         binding: &'static core_ram::Binding,
     ) -> Result<WriteBinding, String> {
         match self.backend.ram_map() {
-            Some(map) if std::ptr::eq(map.binding(), binding) => {
-                if !map.exact() {
-                    return Err(
-                        "this game adds memory of its own (a save chip) that is not measured \
-                         yet, so it is searched but nothing is changed"
-                            .into(),
-                    );
-                }
-            }
+            // A save chip adds save RAM after the measured work memory; it
+            // never moves it and is never written (RamMap::write_bytes keeps
+            // writes inside the proved span).
+            Some(map) if std::ptr::eq(map.binding(), binding) => {}
             _ => return Err("the game's memory was not verified".into()),
         }
         let core = self.core_identity.as_ref().map_err(String::clone)?;
@@ -2467,5 +2528,91 @@ impl FinderSession {
             stderr,
             seed,
         }
+    }
+}
+
+/// The workshop's view of a RetroArch session: every method is the session's
+/// own method of the same meaning, unchanged.
+impl crate::cheat_finder::work_session::WorkSession for FinderSession {
+    fn memory(&mut self) -> &mut dyn archivefs_memscan::MemoryBackend {
+        FinderSession::backend(self)
+    }
+
+    fn running_identity(&self) -> Option<String> {
+        FinderSession::core_identity(self).ok().map(|c| {
+            c.core_sha256()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+    }
+
+    fn write_binding(&mut self, finder_session: &str, profile_id: &str) -> Result<(), String> {
+        FinderSession::write_binding(self, finder_session, profile_id)
+    }
+
+    fn write_once(
+        &mut self,
+        request: &WriteRequest,
+        state: SessionState,
+        byte_order: Option<Order>,
+        active: &[ActiveEntry],
+        pause_confirmed: bool,
+        timeout: Duration,
+    ) -> WriteOutcome {
+        FinderSession::write_once(
+            self,
+            request,
+            state,
+            byte_order,
+            active,
+            pause_confirmed,
+            timeout,
+        )
+    }
+
+    fn needs_first_write(&self) -> bool {
+        FinderSession::needs_first_write(self)
+    }
+
+    fn hold(&mut self, address: u32, value: Value) -> Result<(), Refusal> {
+        FinderSession::hold(self, address, value)
+    }
+
+    fn release(&mut self, address: u32) -> Option<Held> {
+        FinderSession::release(self, address)
+    }
+
+    fn release_all(&mut self) -> usize {
+        FinderSession::release_all(self)
+    }
+
+    fn freeze_tick(
+        &mut self,
+        timeout: Duration,
+        byte_order: Option<Order>,
+    ) -> Vec<(Held, WriteOutcome)> {
+        FinderSession::freeze_tick(self, timeout, byte_order)
+    }
+
+    fn save_state(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<crate::cheat_finder::state_op::SlotFile, crate::cheat_finder::state_op::StateFailure>
+    {
+        FinderSession::save_state(self, timeout)
+    }
+
+    fn load_state(
+        &mut self,
+        set: &[(u32, u8)],
+        retry: bool,
+        timeout: Duration,
+    ) -> Result<(), crate::cheat_finder::state_op::StateFailure> {
+        FinderSession::load_state(self, set, retry, timeout)
+    }
+
+    fn close_writes(&mut self, reason: &str) {
+        FinderSession::close_writes(self, reason);
     }
 }

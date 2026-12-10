@@ -96,7 +96,7 @@ impl Section {
             Self::MultiDisc => "Multi-disc games",
             Self::Storage => "Storage",
             Self::Platforms => "Platforms",
-            Self::Check => "Check Games",
+            Self::Check => "Identify Games",
             Self::Problems => "Problems & Repair",
             Self::Build => "Organisation",
             Self::Converter => "Converter",
@@ -328,7 +328,7 @@ impl FeatureFamily {
             Self::DatsVerification => {
                 "Identify games, review evidence and make safe rename decisions."
             }
-            Self::CheatsMods => "Keep cheats, mods and their conflicts discoverable in one place.",
+            Self::CheatsMods => "Find, apply and keep cheats for your games.",
             Self::SavesStates => "Manage saves, snapshots, restores and memory-card workflows.",
             Self::Emulators => "Set up emulators and review the firmware they require.",
             Self::Mame => "Inspect MAME collections without hiding the existing MAME workflows.",
@@ -420,7 +420,7 @@ pub(super) fn family_children(family: FeatureFamily) -> Vec<FamilyAction> {
                 "quick-rename",
                 "Quick Rename",
                 "Rename files to their verified catalogue names after a preview.",
-                Route::QuickRename,
+                Route::RenameGames,
                 Easy,
             ),
             action(
@@ -781,11 +781,13 @@ pub(super) enum ToolPage {
     HomebrewBrowser,
     PatchPackagePreview,
     ProfileSettings,
+    Graphics,
     WhdloadOptions,
     OpticalCompare,
     SourceImpact,
     ArcadeShelf,
     Vita3kTitles,
+    Rpcs3Installed,
     OpenRct2,
     FolderCheck,
     Relocation,
@@ -794,10 +796,15 @@ pub(super) enum ToolPage {
     SaveEditor,
     GameRecovery,
     HexWorkshop,
+    WhatsNew,
+    RecentlyPlayed,
+    ModsPatches,
+    RosettaMuseum,
+    ResearchCentre,
 }
 
 impl ToolPage {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 35] = [
         Self::AlternativeProviders,
         Self::NeedsAttention,
         Self::Mounts,
@@ -813,11 +820,13 @@ impl ToolPage {
         Self::HomebrewBrowser,
         Self::PatchPackagePreview,
         Self::ProfileSettings,
+        Self::Graphics,
         Self::WhdloadOptions,
         Self::OpticalCompare,
         Self::SourceImpact,
         Self::ArcadeShelf,
         Self::Vita3kTitles,
+        Self::Rpcs3Installed,
         Self::OpenRct2,
         Self::FolderCheck,
         Self::Relocation,
@@ -826,6 +835,11 @@ impl ToolPage {
         Self::SaveEditor,
         Self::GameRecovery,
         Self::HexWorkshop,
+        Self::WhatsNew,
+        Self::RecentlyPlayed,
+        Self::ModsPatches,
+        Self::RosettaMuseum,
+        Self::ResearchCentre,
     ];
 
     pub fn title(self) -> &'static str {
@@ -841,6 +855,7 @@ impl ToolPage {
             Self::DatabaseStatus => "Database status",
             Self::PatchPackagePreview => "Patch-package inspection",
             Self::ProfileSettings => "Per-game settings explanation",
+            Self::Graphics => "Graphics & Enhancements",
             Self::WhdloadOptions => "WHDLoad ToolType review",
             Self::OpticalCompare => "Compare optical layouts",
             Self::SourceImpact => "Source-location impact preview",
@@ -850,14 +865,20 @@ impl ToolPage {
             Self::CheatExtras => "Providers and code previews",
             Self::ArcadeShelf => "Virtual Arcade Shelf",
             Self::Vita3kTitles => "PlayStation Vita (Vita3K) titles",
+            Self::Rpcs3Installed => "PlayStation 3 games installed in RPCS3",
             Self::OpenRct2 => "RollerCoaster Tycoon 2 via OpenRCT2 (alternative)",
-            Self::FolderCheck => "Organise my games",
+            Self::FolderCheck => "Organise Library",
             Self::Relocation => "Move a game between library folders",
             Self::MemoryCards => "PlayStation memory cards",
             Self::SaveManager => "Save Manager",
             Self::SaveEditor => "Save Editor",
             Self::GameRecovery => "Game recovery",
             Self::HexWorkshop => "Hex Workshop",
+            Self::WhatsNew => "What's New",
+            Self::RecentlyPlayed => "Recently Played",
+            Self::ModsPatches => "Mods & Patches",
+            Self::RosettaMuseum => "ROSETTA Museum",
+            Self::ResearchCentre => "Research Centre",
         }
     }
 
@@ -884,6 +905,7 @@ impl ToolPage {
                 "Inspect patches and untrusted package metadata without applying anything."
             }
             Self::ProfileSettings => "Classify pasted emulator settings without applying them.",
+            Self::Graphics => "Picture styles, shaders and display options for the games you play.",
             Self::WhdloadOptions => {
                 "Explain supplied ToolTypes and Config metadata without changing an installation."
             }
@@ -911,6 +933,9 @@ impl ToolPage {
             Self::Vita3kTitles => {
                 "Start a title that is already installed in Vita3K; EmuWiz installs and changes nothing."
             }
+            Self::Rpcs3Installed => {
+                "See and start the games RPCS3 already has installed; EmuWiz installs, moves and changes nothing there."
+            }
             Self::OpenRct2 => {
                 "Play RollerCoaster Tycoon 2 with an OpenRCT2 you installed, using your own game folder; nothing is installed or copied."
             }
@@ -935,6 +960,21 @@ impl ToolPage {
             Self::HexWorkshop => {
                 "Look at the bytes and checksums of any ROM, save or file, change bytes on a copy, compare two files, and export the changes as a new file or an IPS or BPS patch. The original is only read."
             }
+            Self::RecentlyPlayed => {
+                "The games you played from EmuWiz, newest first, with how long you played and a button to play again. Launches where no emulator started are kept apart."
+            }
+            Self::ModsPatches => {
+                "Patches, translations and other changes to a game, each previewed first and kept with an Undo."
+            }
+            Self::RosettaMuseum => {
+                "Hidden menus, debug features and unused content: documented, independently verified and still unresolved."
+            }
+            Self::ResearchCentre => {
+                "Investigate games from your library for hidden features, using an AI model you run yourself."
+            }
+            Self::WhatsNew => {
+                "The features added since the last build you installed, each with a button that opens it."
+            }
         }
     }
 
@@ -950,7 +990,7 @@ impl ToolPage {
             Self::PlatformAliases => Section::Settings,
             Self::DatabaseStatus => Section::Settings,
             Self::PatchPackagePreview => Section::Mods,
-            Self::ProfileSettings => Section::Emulators,
+            Self::ProfileSettings | Self::Graphics => Section::Emulators,
             Self::WhdloadOptions => Section::Mods,
             Self::OpticalCompare => Section::Converter,
             Self::SourceImpact => Section::Sources,
@@ -960,12 +1000,15 @@ impl ToolPage {
             Self::CheatExtras => Section::Mods,
             Self::ArcadeShelf => Section::Games,
             Self::Vita3kTitles => Section::Games,
+            Self::Rpcs3Installed => Section::Games,
             Self::OpenRct2 => Section::Games,
             Self::FolderCheck => Section::Games,
             Self::Relocation => Section::Games,
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => Section::Saves,
             Self::GameRecovery => Section::Problems,
             Self::HexWorkshop => Section::Mods,
+            Self::WhatsNew | Self::RecentlyPlayed => Section::Home,
+            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => Section::Mods,
         }
     }
 
@@ -980,7 +1023,7 @@ impl ToolPage {
             Self::ViewHistory | Self::LibraryViews => "Organise & Export",
             Self::PlatformAliases | Self::DatabaseStatus => "Settings",
             Self::PatchPackagePreview => "Tools",
-            Self::ProfileSettings => "Tools",
+            Self::ProfileSettings | Self::Graphics => "Tools",
             Self::WhdloadOptions => "Tools",
             Self::OpticalCompare => "Tools",
             Self::SourceImpact => "Tools",
@@ -990,12 +1033,15 @@ impl ToolPage {
             Self::CheatExtras => "Enhance",
             Self::ArcadeShelf => "Games & collection",
             Self::Vita3kTitles => "Games & collection",
+            Self::Rpcs3Installed => "Games & collection",
             Self::OpenRct2 => "Games & collection",
             Self::FolderCheck => "Games & collection",
             Self::Relocation => "Games & collection",
             Self::MemoryCards | Self::SaveEditor | Self::SaveManager => "Saves & States",
             Self::GameRecovery => "Health & Recovery",
             Self::HexWorkshop => "Tools",
+            Self::WhatsNew | Self::RecentlyPlayed => "Home",
+            Self::ModsPatches | Self::RosettaMuseum | Self::ResearchCentre => "Mods & Cheats",
         }
     }
 }
@@ -1014,6 +1060,8 @@ pub(super) enum Route {
     /// verify automatically, finished.
     ReviewIdentity(i64),
     QuickRename,
+    /// The one simplified Rename Games page (every rename shortcut lands here).
+    RenameGames,
     /// The platform-first Check My Games flow for one canonical platform, so
     /// the destination already knows which platform the person came from.
     PlatformCheck(String),
@@ -1023,6 +1071,8 @@ pub(super) enum Route {
     LibraryFiles,
     /// Systems confirmed once for whole folders, with bulk confirmation.
     FolderSystems,
+    /// Your game folders: rescan, add a folder, and each folder's games and drive state.
+    LibraryFolders,
     /// A native page for a former legacy-only tool.
     Tool(ToolPage),
     Task {
@@ -1047,10 +1097,12 @@ impl Route {
             Self::Game(_) => Section::Games,
             Self::ReviewIdentity(_) => Section::Check,
             Self::QuickRename => Section::Dat,
+            Self::RenameGames => Section::Games,
             Self::PlatformCheck(_) => Section::Check,
             Self::GameCheck(_) => Section::Check,
             Self::LibraryFiles => Section::Problems,
             Self::FolderSystems => Section::Check,
+            Self::LibraryFolders => Section::Sources,
             Self::Tool(tool) => tool.home(),
         }
     }
@@ -1085,13 +1137,39 @@ impl Route {
 
 /// Presentation-only location labels for the app chrome. Navigation remains
 /// owned by `Route` and `Router`.
+/// The sidebar names of the destinations whose pages must carry exactly that
+/// name as their title and breadcrumb.
+const SIDEBAR_NAMED: &[&str] = &[
+    "duplicates",
+    "dat-catalogues",
+    "storage",
+    "import-export",
+    "repair",
+    "history",
+];
+
+/// The sidebar name of `route` when it is exactly one of those destinations.
+pub(super) fn sidebar_name(route: &Route) -> Option<&'static str> {
+    super::nav_groups::ENTRIES
+        .iter()
+        .filter(|entry| SIDEBAR_NAMED.contains(&entry.id))
+        .find(|entry| entry.route().as_ref() == Some(route))
+        .map(|entry| entry.label)
+}
+
 pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<String> {
+    if let Some(name) = sidebar_name(route) {
+        return vec![name.to_string()];
+    }
     if matches!(route, Route::BrowsePlay | Route::BrowsePlayGame(_)) {
         let mut labels = vec!["Browse & Play".to_string()];
         if let Some(game_title) = game_title.filter(|title| !title.trim().is_empty()) {
             labels.push(game_title.to_string());
         }
         return labels;
+    }
+    if matches!(route, Route::RenameGames) {
+        return vec!["Your Collection".into(), "Rename Games".into()];
     }
     if matches!(route, Route::QuickRename) {
         return vec!["DATs & Verification".into(), "Quick Rename".into()];
@@ -1105,7 +1183,10 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return labels;
     }
     if matches!(route, Route::FolderSystems) {
-        return vec!["Check Games".into(), "Folder systems".into()];
+        return vec!["Detect Game Systems".into()];
+    }
+    if matches!(route, Route::LibraryFolders) {
+        return vec!["Library".into(), "Manage Existing Folders".into()];
     }
     if matches!(route, Route::LibraryFiles) {
         return vec!["Problems & Repair".into(), "Library files check".into()];
@@ -1114,7 +1195,7 @@ pub(super) fn breadcrumb_labels(route: &Route, game_title: Option<&str>) -> Vec<
         return vec![tool.parent_label().into(), tool.title().into()];
     }
     if let Route::PlatformCheck(platform) = route {
-        return vec!["Check Games".into(), platform.clone()];
+        return vec!["Identify Games".into(), platform.clone()];
     }
     if matches!(route, Route::ReviewIdentity(_) | Route::GameCheck(_)) {
         let mut labels = vec!["Games".to_string()];
@@ -1180,7 +1261,7 @@ mod tests {
         );
         assert_eq!(
             breadcrumb_labels(&Route::Section(Section::Check), None),
-            ["DATs & Verification", "Check Games"]
+            ["DATs & Verification", "Identify Games"]
         );
         assert_eq!(
             breadcrumb_labels(

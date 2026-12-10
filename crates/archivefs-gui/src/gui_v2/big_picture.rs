@@ -21,7 +21,7 @@ pub(super) mod nav;
 
 use super::{
     App,
-    browse_play::{PRESERVATION_ONLY_SENTENCE, thousands},
+    browse_play::{INSTALLED_GAME_SENTENCE, PRESERVATION_ONLY_SENTENCE, thousands},
     launch_readiness_summary::{self as readiness, Attempt, CompactReadiness, ReadinessAction},
     library::{Game, Library, media_kind_label},
     media_sources::Kind,
@@ -380,6 +380,8 @@ fn session_notice(title: &str, attempt: Option<&Attempt>) -> Notice {
 fn tile_badge(game: &Game) -> Option<(&'static str, Color32)> {
     if game.is_preservation_only() {
         Some(("Not playable", blue::SECONDARY_TEXT))
+    } else if game.is_installed_game() {
+        Some((game.installed_status(), blue::SECONDARY_TEXT))
     } else if let Some(why) = game.not_here() {
         match game.known_missing() {
             true => Some((why, blue::BAD_TEXT)),
@@ -867,6 +869,9 @@ impl App {
                 Some(game) if game.is_preservation_only() => {
                     state.notice = Some(Notice::new(Tone::Warning, PRESERVATION_ONLY_SENTENCE));
                 }
+                Some(game) if game.is_installed_game() => {
+                    state.notice = Some(Notice::new(Tone::Warning, INSTALLED_GAME_SENTENCE));
+                }
                 Some(game) => {
                     state.notice = None;
                     state.enter_step(Step::Launch(game.archive.id));
@@ -948,6 +953,10 @@ impl App {
                     state.notice = Some(Notice::new(Tone::Warning, PRESERVATION_ONLY_SENTENCE));
                     return;
                 }
+                Some(game) if game.is_installed_game() => {
+                    state.notice = Some(Notice::new(Tone::Warning, INSTALLED_GAME_SENTENCE));
+                    return;
+                }
                 Some(_) => {}
                 None => return,
             },
@@ -962,9 +971,11 @@ impl App {
         state.notice = None;
         // The Launch page creates these on first draw; Play needs them now so
         // a game never checked before still has its Play waiting for it.
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(context.clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
         let _ = workflows.readiness_action_route(context, ReadinessAction::Play, id);
         state.enter_step(Step::Launch(id));
     }
@@ -978,7 +989,7 @@ impl App {
             || self
                 .library
                 .game(id)
-                .is_none_or(|game| game.is_preservation_only())
+                .is_none_or(|game| game.no_file_launch())
         {
             return;
         }
@@ -1044,9 +1055,11 @@ impl App {
         if !activated {
             return;
         }
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         // Already on this game's Launch page: the fallback route is where we are.
         let _ = workflows.readiness_action_route(ui.ctx(), ReadinessAction::Play, id);
         let waiting = pending(self);
@@ -1467,9 +1480,11 @@ impl App {
     /// The same read-only compact projection as the Library's selected-game
     /// panel. The Game step was opened on purpose, so it needs no settle delay.
     fn big_picture_readiness(&mut self, ui: &egui::Ui, game: &Game) -> CompactReadiness {
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.note_catalogue_row(&game.archive);
         workflows.note_verified_system(game, game.dat_exact.is_some());
         let view = workflows.compact_readiness(

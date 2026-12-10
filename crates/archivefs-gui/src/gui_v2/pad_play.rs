@@ -112,13 +112,15 @@ impl App {
         let Some(game) = self.library.game(id) else {
             return;
         };
-        if game.is_preservation_only() {
+        if game.no_file_launch() {
             self.go(Route::BrowsePlayGame(id));
             return;
         }
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(context.clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
         if let Some(route) = workflows.readiness_action_route(context, ReadinessAction::Play, id) {
             self.go(route);
         }
@@ -132,7 +134,7 @@ impl App {
         if self
             .library
             .game(game)
-            .is_none_or(|game| game.is_preservation_only())
+            .is_none_or(|game| game.no_file_launch())
         {
             return;
         }

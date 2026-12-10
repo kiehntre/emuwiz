@@ -572,6 +572,7 @@ mod tests {
                         platform_id: "Game Boy".into(),
                         core_library: core.clone(),
                         content_path: content.to_path_buf(),
+                        staged_from: None,
                     },
                 };
                 let mut process = archivefs_core::launch::execution::spawn_retroarch(command)

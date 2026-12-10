@@ -138,10 +138,13 @@ pub fn inventory_with_sram_origins(roots: &[PersistentStateRoot]) -> PersistentS
     }
     match store::Store::open(&root, false).and_then(|s| s.receipts()) {
         Ok(receipts) => {
-            project(&mut result, receipts, scopes.as_slice());
+            let put_back = PutBack::recorded();
+            project_with(&mut result, receipts, scopes.as_slice(), &put_back);
             if let Ok(store) = store::Store::open(&root, false) {
                 match adopt::live(&store) {
-                    Ok(adopted) => project_adopted(&mut result, adopted, scopes.as_slice()),
+                    Ok(adopted) => {
+                        project_adopted(&mut result, adopted, scopes.as_slice(), &put_back)
+                    }
                     Err(e) => result.warnings.push(format!(
                         "Confirmed saves need review: {e}. No confirmation was applied."
                     )),
@@ -190,10 +193,11 @@ pub(super) fn project_adopted(
     result: &mut PersistentStateInventory,
     adopted: Vec<adopt::AdoptionRecord>,
     scope: impl CurrentScopes,
+    put_back: &PutBack,
 ) {
     for adoption in adopted {
-        let valid =
-            context_current(&adoption.context, scope).and_then(|()| current(&adoption.artifact));
+        let valid = context_current(&adoption.context, scope)
+            .and_then(|()| as_now(&adoption.artifact, put_back).map(|_| ()));
         // As for an observed origin: an inventory record that says this
         // file is another verified game's is a conflict, never answered by
         // a confirmation.
@@ -240,10 +244,20 @@ pub(super) fn project_adopted(
 }
 /// How a record's warning about an origin that is not current begins.
 pub(crate) const NEEDS_REVIEW: &str = "SRAM origin needs review: ";
+#[cfg(test)]
 pub(super) fn project(
     result: &mut PersistentStateInventory,
     receipts: Vec<Receipt>,
     scope: impl CurrentScopes,
+) {
+    project_with(result, receipts, scope, &PutBack::default());
+}
+
+pub(super) fn project_with(
+    result: &mut PersistentStateInventory,
+    receipts: Vec<Receipt>,
+    scope: impl CurrentScopes,
+    put_back: &PutBack,
 ) {
     let mut by_path: BTreeMap<PathBuf, Vec<SramOrigin>> = BTreeMap::new();
     for receipt in receipts {
@@ -261,7 +275,9 @@ pub(super) fn project(
                     return Err("Inconsistent capture receipt".into());
                 }
                 context_current(&origin.context, scope)?;
-                current(&origin.artifact)
+                // Put back by a restore or its Undo: the same save.
+                origin.artifact = as_now(&origin.artifact, put_back)?;
+                Ok(())
             })();
             if let Err(e) = valid {
                 // A withdrawn confirmation's own explanation is kept.

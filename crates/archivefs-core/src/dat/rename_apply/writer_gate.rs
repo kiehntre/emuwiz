@@ -19,7 +19,26 @@
 
 use std::path::{Path, PathBuf};
 
+mod confinement;
 mod profile;
+
+/// Remembers a journal folder or a game folder this process is working on: an
+/// unregistered EmuWiz that could write there always closes the gate, however
+/// it is sandboxed.
+pub(super) fn protect(path: &Path) {
+    confinement::protect(path);
+}
+
+/// Why a running EmuWiz is not shown by the kernel to be unable to write this
+/// process's profile, or the given journal and game folders (`None` when it
+/// is shown so). A diagnostic for acceptance probes: it decides nothing and
+/// reads only the process's mount table, privileges and open-file names.
+pub fn sandbox_diagnostic(pid: u32, folders: &[std::path::PathBuf]) -> Option<&'static str> {
+    for folder in folders {
+        confinement::protect(folder);
+    }
+    confinement::why_not_confined(pid)
+}
 
 /// Alternate process-table root (default `/proc`). Set by test isolation and
 /// compiled only into test builds: an environment variable must never be able
@@ -372,26 +391,96 @@ fn candidate_executable(process: &Path) -> Result<Option<PathBuf>, String> {
             // non-dumpable process. EmuWiz never is one, so only the listed
             // system programs, matched on kernel evidence as well as their
             // names, are passed over. Every other hidden process refuses.
-            if error.kind() == std::io::ErrorKind::PermissionDenied
-                && known_hidden_program(process).is_some()
-            {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                if known_hidden_program(process).is_some() {
+                    return Ok(None);
+                }
+                match hidden_process_kind(process) {
+                    HiddenKind::NotEmuwiz => return Ok(None),
+                    HiddenKind::MaybeEmuwiz => {
+                        return Err(format!(
+                            "{HIDDEN_WRITER_RUNNING} (PID {}, {}) and EmuWiz cannot look inside \
+                             it. Close that EmuWiz window or terminal copy, then try again. \
+                             Organising, renaming and Undo are disabled until then. Nothing was \
+                             changed",
+                            process.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                            describe_process(process)
+                        ));
+                    }
+                    HiddenKind::Unknown => {}
+                }
+            }
+            let zombie = || {
+                std::fs::read_to_string(process.join("stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(')')
+                            .map(|(_, rest)| rest.split_whitespace().next() == Some("Z"))
+                    })
+                    .unwrap_or(false)
+            };
+            if zombie() {
                 return Ok(None);
             }
-            let zombie = std::fs::read_to_string(process.join("stat"))
-                .ok()
-                .and_then(|stat| {
-                    stat.rsplit_once(')')
-                        .map(|(_, rest)| rest.split_whitespace().next() == Some("Z"))
-                })
-                .unwrap_or(false);
-            if zombie {
-                Ok(None)
-            } else {
-                Err(inspection_error(error))
+            // A process that is in the middle of exiting has already given up
+            // its program (`exe` is NotFound) but is not yet a zombie and not
+            // yet gone. That lasts moments: wait, briefly and boundedly, for
+            // it to finish exiting. One that stays alive without a readable
+            // program still refuses.
+            if error.kind() == std::io::ErrorKind::NotFound {
+                for _ in 0..EXITING_PROCESS_CHECKS {
+                    std::thread::sleep(EXITING_PROCESS_PAUSE);
+                    if let Ok(executable) = read_executable_link(process) {
+                        return Ok(Some(executable));
+                    }
+                    if std::fs::metadata(process)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        || zombie()
+                    {
+                        return Ok(None);
+                    }
+                }
             }
+            Err(inspection_error(error))
         }
     }
 }
+
+/// Prefix of the refusal for a running process that hides its program but
+/// looks like EmuWiz.
+pub const HIDDEN_WRITER_RUNNING: &str = "another copy of EmuWiz seems to be running";
+
+enum HiddenKind {
+    /// Name and command line are readable and nothing mentions EmuWiz.
+    NotEmuwiz,
+    /// Its name or command line mentions EmuWiz.
+    MaybeEmuwiz,
+    /// Name or command line cannot be read: nothing can show it is not EmuWiz.
+    Unknown,
+}
+
+/// Classifies a same-user process whose `exe` the kernel hides, from evidence
+/// that does not need `exe`: `comm` and `cmdline` are readable for any process
+/// of the user. The kernel hides `exe` from its own user only for a
+/// non-dumpable process (set-id or file-capability programs, programs that
+/// switch off dumping, some sandboxes and security modules). EmuWiz is never
+/// one, so a hidden process whose name and whole command line do not mention
+/// EmuWiz cannot be an EmuWiz writer. One that does mention it, or whose
+/// name or command line cannot be read, still closes the gate.
+fn hidden_process_kind(process: &Path) -> HiddenKind {
+    let (Some(comm), Some(arguments)) = (command_name(process), arguments(process)) else {
+        return HiddenKind::Unknown;
+    };
+    if mentions_emuwiz(&comm) || arguments.iter().any(|argument| mentions_emuwiz(argument)) {
+        HiddenKind::MaybeEmuwiz
+    } else {
+        HiddenKind::NotEmuwiz
+    }
+}
+
+/// How long an exiting process is given to finish exiting (100 x 5 ms).
+const EXITING_PROCESS_CHECKS: u32 = 100;
+const EXITING_PROCESS_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -920,7 +1009,7 @@ pub fn check() -> Result<(), String> {
 
 /// Whether an error is the older-writer refusal.
 pub fn is_older_writer_refusal(error: &str) -> bool {
-    error.contains(OLDER_WRITER_RUNNING)
+    error.contains(OLDER_WRITER_RUNNING) || error.contains(HIDDEN_WRITER_RUNNING)
 }
 
 #[cfg(test)]
@@ -1023,6 +1112,31 @@ pub(crate) mod tests {
         assert!(candidate_executable(&process).unwrap().is_none());
     }
 
+    /// A process caught mid-exit (program already given up, not yet a zombie,
+    /// not yet gone) is waited for, not refused at once: on a busy machine
+    /// some short-lived program is always exiting, and that refused real
+    /// journal work (link-repair rehearsal 2026-12-05, twice). One that
+    /// never finishes exiting still refuses (the test above).
+    #[test]
+    fn a_process_caught_while_exiting_is_waited_for_and_then_safe() {
+        for becomes_zombie in [true, false] {
+            let table = fake_table("sleep", 4_800_004, "84");
+            let process = table.path().join("4800004");
+            std::fs::remove_file(process.join("exe")).unwrap();
+            let finishing = process.clone();
+            let exit = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                if becomes_zombie {
+                    std::fs::write(finishing.join("stat"), "4800004 (sleep) Z 1 1").unwrap();
+                } else {
+                    std::fs::remove_dir_all(&finishing).unwrap();
+                }
+            });
+            assert!(candidate_executable(&process).unwrap().is_none());
+            exit.join().unwrap();
+        }
+    }
+
     /// Adds a process whose `exe` the kernel hides (PermissionDenied).
     /// `cmdline: None` leaves it unreadable (absent).
     fn add_hidden(
@@ -1105,7 +1219,6 @@ pub(crate) mod tests {
         );
         // A root-owned sshd parent cannot be faked as another user; this
         // test runner's table entry is owned by whoever runs it.
-        let root_owned = unsafe { libc::geteuid() } == 0;
         add_process(root, "sshd", 4_900_005, "1");
         std::fs::write(root.join("4900005/comm"), "sshd\n").unwrap();
         add_hidden(
@@ -1134,16 +1247,13 @@ pub(crate) mod tests {
                 "{pid}"
             );
         }
-        // The sshd session is skipped only when its parent really is root's.
-        let session = candidate_executable(&root.join("4900006"));
-        assert_eq!(session.is_ok(), root_owned, "{session:?}");
-        if !root_owned {
-            assert!(gate(root).is_err());
-            // Without its session the SFTP server is unproven too.
-            std::fs::remove_dir_all(root.join("4900006")).unwrap();
-            assert!(candidate_executable(&root.join("4900007")).is_err());
-            std::fs::remove_dir_all(root.join("4900007")).unwrap();
-        }
+        // Listed or not, a hidden process that does not mention EmuWiz is
+        // passed over; the kernel evidence only names why it is hidden.
+        assert!(
+            candidate_executable(&root.join("4900006"))
+                .unwrap()
+                .is_none()
+        );
         gate(root).unwrap();
     }
 
@@ -1213,9 +1323,15 @@ pub(crate) mod tests {
                 PLAIN,
             );
             let agent = add_hidden(root, 4_900_049, *ppid, comm, Some(cmdline), PLAIN);
-            let refusal = candidate_executable(&agent).unwrap_err();
-            assert!(refusal.contains(&format!("{comm:?}")), "{refusal}");
-            assert!(gate(root).is_err(), "{ppid} {comm} {cmdline:?}");
+            let text = format!("{comm} {}", String::from_utf8_lossy(cmdline)).to_lowercase();
+            if text.contains("emuwiz") {
+                let refusal = candidate_executable(&agent).unwrap_err();
+                assert!(refusal.contains(&format!("{comm:?}")), "{refusal}");
+                assert!(gate(root).is_err(), "{ppid} {comm} {cmdline:?}");
+            } else {
+                assert!(candidate_executable(&agent).unwrap().is_none());
+                gate(root).unwrap();
+            }
             hide_executable_for_this_thread(None);
         }
         let table = tempfile::tempdir().unwrap();
@@ -1300,50 +1416,147 @@ pub(crate) mod tests {
         );
     }
 
+    /// A normal desktop has many other same-user programs that hide `exe`
+    /// (set-id, capability-bearing or self-protecting). None mentions EmuWiz,
+    /// so none may close the gate, listed or not, with or without their
+    /// kernel evidence.
     #[test]
-    fn a_hidden_program_that_is_not_listed_or_lacks_its_evidence_refuses() {
+    fn a_hidden_program_that_does_not_mention_emuwiz_does_not_block() {
         let _reset = Reset;
         let cases: &[(u32, &str, &[u8], &str)] = &[
-            // Not listed.
             (1, "some-daemon", b"/usr/bin/some-daemon\0", PLAIN),
-            // gpg-agent only as its user service starts it.
-            (1, "gpg-agent", b"/usr/bin/gpg-agent\0--supervised\0", PLAIN),
+            (
+                1,
+                "xinit",
+                b"xinit\0/etc/X11/xinit/xinitrc\0--\0:1\0",
+                PLAIN,
+            ),
+            (1, "flatpak-portal", b"/usr/libexec/flatpak-portal\0", PLAIN),
+            (4_242, "steam", b"/usr/lib/steam/steam\0-silent\0", PLAIN),
             (
                 4_242,
                 "gpg-agent",
                 b"/usr/bin/gpg-agent\0--supervised\0",
                 PLAIN,
             ),
-            // Listed names without the kernel evidence for being hidden.
-            (
-                4_242,
-                "systemd",
-                b"/usr/lib/systemd/systemd\0--user\0",
-                PLAIN,
-            ),
-            (1, "systemd", b"/usr/lib/systemd/systemd\0", PLAIN),
             (
                 1,
                 "systemd",
                 b"/usr/lib/systemd/systemd\0--user\0--x\0",
                 PLAIN,
             ),
-            (1, "(sd-pam)", b"(sd-pam)\0", PLAIN),
             (1, "sunshine", b"/usr/bin/sunshine\0", PLAIN),
-            (1, "ssh-agent", b"/usr/bin/ssh-agent\0", PLAIN),
             (1, "sshd", b"sshd: me@pts/0\0", PLAIN),
-            (1, "sftp-server", b"/usr/lib/openssh/sftp-server\0", PLAIN),
-            // Name and start must agree.
             (1, "systemd", b"/usr/bin/other\0--user\0", PLAIN),
         ];
         for (ppid, comm, cmdline, status) in cases {
             let table = tempfile::tempdir().unwrap();
             let process = add_hidden(table.path(), 4_900_031, *ppid, comm, Some(cmdline), status);
-            let refusal = candidate_executable(&process).unwrap_err();
-            assert!(refusal.contains(&format!("{comm:?}")), "{refusal}");
-            assert!(gate(table.path()).is_err(), "{comm} {cmdline:?}");
+            assert!(
+                candidate_executable(&process).unwrap().is_none(),
+                "{comm} {cmdline:?}"
+            );
+            gate(table.path()).unwrap_or_else(|e| panic!("{comm}: {e}"));
             hide_executable_for_this_thread(None);
         }
+    }
+
+    /// The refusal for a hidden process that looks like EmuWiz names the
+    /// copy and says what to do, in plain words.
+    #[test]
+    fn a_hidden_emuwiz_like_process_refuses_with_an_actionable_message() {
+        let _reset = Reset;
+        let table = tempfile::tempdir().unwrap();
+        add_hidden(
+            table.path(),
+            4_900_061,
+            1,
+            "AppRun",
+            Some(b"/tmp/.mount_x/AppRun\0--open\0/home/me/emuwiz-library\0"),
+            PLAIN,
+        );
+        let refusal = gate(table.path()).unwrap_err();
+        assert!(refusal.starts_with(HIDDEN_WRITER_RUNNING), "{refusal}");
+        assert!(refusal.contains("PID 4900061"), "{refusal}");
+        assert!(refusal.contains("Close that EmuWiz"), "{refusal}");
+        assert!(refusal.contains("try again"), "{refusal}");
+        assert!(!refusal.contains("cannot inspect"), "{refusal}");
+        assert!(is_older_writer_refusal(&refusal));
+    }
+
+    /// An EmuWiz-named process whose `exe` is hidden cannot prove a
+    /// registration (a record needs the executable identity), so it blocks.
+    #[test]
+    fn a_hidden_emuwiz_cannot_be_a_registered_writer() {
+        let _reset = Reset;
+        let table = tempfile::tempdir().unwrap();
+        let process = add_hidden(
+            table.path(),
+            4_900_062,
+            1,
+            "emuwiz",
+            Some(b"/usr/bin/emuwiz\0"),
+            PLAIN,
+        );
+        assert!(candidate_executable(&process).is_err());
+        assert!(gate(table.path()).is_err());
+    }
+
+    /// Other users' processes are not inspected by this gate: it protects
+    /// the current user's journals and registry. Unchanged by the hidden
+    /// process rule.
+    #[test]
+    fn a_process_of_another_user_is_not_inspected() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let init = Path::new("/proc/1");
+        if std::fs::metadata(init).is_err() {
+            return;
+        }
+        assert!(candidate_executable(init).unwrap().is_none());
+    }
+
+    /// Read-only probe of the REAL /proc (run by hand with `--ignored
+    /// --nocapture`): what the old rule (refuse every hidden process that is
+    /// not a listed system program) and the current rule say about each
+    /// running process. Writes nothing.
+    #[test]
+    #[ignore = "inspects the real /proc; run by hand"]
+    fn real_proc_probe() {
+        let (mut old_refused, mut new_refused, mut hidden) = (0, 0, 0);
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let path = entry.path();
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+            {
+                continue;
+            }
+            let Err(error) = read_executable_link(&path) else {
+                continue;
+            };
+            if error.kind() != std::io::ErrorKind::PermissionDenied {
+                continue;
+            }
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&path).map_or(true, |m| m.uid() != unsafe { libc::geteuid() }) {
+                continue;
+            }
+            hidden += 1;
+            let old = known_hidden_program(&path).is_none();
+            let new = candidate_executable(&path).is_err();
+            old_refused += usize::from(old);
+            new_refused += usize::from(new);
+            println!(
+                "hidden {} old_refuses={old} new_refuses={new}",
+                describe_process(&path)
+            );
+        }
+        println!(
+            "SUMMARY same-user hidden={hidden} old_refused={old_refused} new_refused={new_refused}"
+        );
     }
 
     /// Writes the registration a sealing-capable instance would write.

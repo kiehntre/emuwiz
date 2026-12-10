@@ -112,9 +112,13 @@ fn simple_breadcrumbs_start_with_the_highlighted_sidebar_row() {
         Route::MameWorkflow,
     ] {
         let labels = crumbs(&route, Some("Pac-Man"));
-        let destination = crate::gui_v2::simple_shell::destination_for(&route)
-            .expect("highlighted row")
-            .label();
+        // The six destinations the redesigned sidebar names carry that name;
+        // every other page starts with the row the rail highlights.
+        let destination = crate::gui_v2::routes::sidebar_name(&route).unwrap_or_else(|| {
+            crate::gui_v2::simple_shell::destination_for(&route)
+                .expect("highlighted row")
+                .label()
+        });
         assert_eq!(labels[0], destination, "{route:?}: {labels:?}");
     }
     // The Classic trail is unchanged.
@@ -138,7 +142,9 @@ fn the_setup_page_trail_reads_setup_in_the_blue_view() {
 
 #[test]
 fn home_tiles_show_every_explanation_whole_at_small_window_sizes() {
-    for size in [[1440.0, 900.0], [1280.0, 800.0]] {
+    // Widths of small windows; tall enough that both rows of the roomy tiles
+    // are inside the viewport (a tile below the fold is not painted at all).
+    for size in [[1440.0, 1800.0], [1280.0, 1700.0]] {
         let context = egui::Context::default();
         let mut app = blue_app(&context, Vec::new());
         app.router.current = Route::Home;
@@ -218,7 +224,7 @@ fn page_down_and_page_up_scroll_ordinary_pages() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1024.0, 600.0];
+    let size = [1024.0, 420.0];
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");
@@ -261,7 +267,7 @@ fn page_keys_are_left_to_a_focused_text_field() {
     let context = egui::Context::default();
     let mut app = blue_app(&context, Vec::new());
     app.router.current = Route::Section(Section::Dat);
-    let size = [1024.0, 600.0];
+    let size = [1024.0, 420.0];
     frame(&context, &mut app, size);
     let start = frame(&context, &mut app, size);
     let before = top_of(&start, DAT_PAGE_INTRO).expect("DAT page content");

@@ -74,7 +74,20 @@ pub fn preflight_amiga_whdload_launch(
     regular_file(&command.executable, "emulator executable")?;
     regular_file(&command.profile_configuration, "WHDLoad emulator profile")?;
     match command.target_format {
-        WhdloadPackageFormat::Lha => regular_file(&command.target, "verified WHDLoad package")?,
+        // A package reached through a library link (the file itself, or a
+        // linked folder above it) must pass the shared link gate; the
+        // emulator is still given the row path. An installed folder, which
+        // the game writes into, stays strict.
+        WhdloadPackageFormat::Lha => {
+            match crate::launch::linked_content::linked_file_identity(&command.target) {
+                Some(linked) => {
+                    linked.map_err(|detail| AmigaWHDLoadLaunchError {
+                        detail: format!("verified WHDLoad package unavailable: {detail}"),
+                    })?;
+                }
+                None => regular_file(&command.target, "verified WHDLoad package")?,
+            }
+        }
         WhdloadPackageFormat::InstalledDirectory => {
             real_directory(&command.target, "installed WHDLoad folder")?;
             regular_file(
@@ -269,6 +282,40 @@ mod tests {
             preflight_amiga_whdload_launch(&plan).unwrap().arguments,
             command.arguments
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_link_to_the_package_launches_and_a_broken_one_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("My Game.lha");
+        let configuration = temp.path().join("profile.uae");
+        fs::write(&real, b"verified package fixture").unwrap();
+        fs::write(&configuration, b"profile fixture").unwrap();
+        let library = temp.path().join("library");
+        fs::create_dir(&library).unwrap();
+        let link = library.join("My Game.lha");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut value = input(AmigaEmulatorKind::Amiberry);
+        value.target.as_mut().unwrap().package_path = link.clone();
+        value.profile.configuration = Some(configuration);
+        let emulator = temp.path().join("amiberry");
+        fs::write(&emulator, b"emulator fixture").unwrap();
+        value.profile.executable = Some(emulator);
+        let plan =
+            crate::launch::amiga_whdload_command::build_amiberry_whdload_command_plan(&value);
+        let command = plan.command.as_ref().unwrap();
+        // The emulator is given the row (link) path, exactly as planned.
+        assert_eq!(command.target, link);
+        assert_eq!(
+            preflight_amiga_whdload_launch(&plan).unwrap().arguments,
+            command.arguments
+        );
+        assert_eq!(fs::read(&real).unwrap(), b"verified package fixture");
+        // The link leads nowhere: refused with the cause.
+        fs::remove_file(&real).unwrap();
+        let refusal = preflight_amiga_whdload_launch(&plan).unwrap_err();
+        assert!(refusal.detail.contains("not there"), "{}", refusal.detail);
     }
 
     #[test]

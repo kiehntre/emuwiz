@@ -12,7 +12,7 @@ use super::history::{SnapshotHistoryEntry, SnapshotListing, history_for_location
 use super::tree_restore::safety::{
     DirectoryRestorePreview, DirectorySaveBinding, EmulatorQuiescence, FilesystemSpace,
     QuiescenceProvider, ResolvedSaveGame, RestoreSpaceProvider, apply_directory_restore,
-    preview_directory_restore, recover_directory_restore, undo_directory_restore,
+    preview_directory_restore, recover_directory_restore, undo_directory_restore_marking,
 };
 use super::tree_restore::{
     TreeRestoreError, TreeRestoreJournal, TreeRestoreOptions, TreeRestoreRefusal,
@@ -107,6 +107,9 @@ pub struct KeptCopy {
     /// Newest restore of it that can be undone, or that never finished.
     pub journal: Option<TreeRestoreJournal>,
     pub in_use: EmulatorQuiescence,
+    /// Which emulator keeps it from being backed up or restored, and why.
+    /// `None` when nothing does.
+    pub in_use_why: Option<String>,
 }
 
 impl KeptCopy {
@@ -181,6 +184,16 @@ fn binding(folder: &Path) -> DirectorySaveBinding {
     }
 }
 
+/// Whether anything is using the kept folder `folder` now, for the module that
+/// moves a kept folder aside (`launch::game_working_earlier`): the check a
+/// backup or a restore makes here, not a second one.
+pub(crate) fn folder_in_use(
+    folder: &Path,
+    observer: &dyn QuiescenceProvider,
+) -> EmulatorQuiescence {
+    KeptCopyUse::new(observer, None).observe(&binding(folder))
+}
+
 fn identity(folder: &Path) -> String {
     let id = folder.file_name().unwrap_or_default().to_string_lossy();
     format!("emuwiz-kept-copy-{id}")
@@ -235,6 +248,7 @@ fn snapshots(folders: &Folders, connected: Option<&Path>) -> SnapshotListing {
         let there = list_snapshots(root);
         all.snapshots.extend(there.snapshots);
         all.warnings.extend(there.warnings);
+        all.unreadable.extend(there.unreadable);
     }
     all.snapshots.retain(|s| {
         is_kept_folder(&folders.copies, &s.manifest.original_save_path)
@@ -457,7 +471,9 @@ pub fn to_restore(
     let provider = KeptCopyUse::new(observer, None);
     let closed = || provider.observe(&binding(folder)) == EmulatorQuiescence::Closed;
     if !closed() {
-        return Err("close the emulator first".into());
+        return Err(
+            in_use_why(folder, observer).unwrap_or_else(|| "close the emulator first".into())
+        );
     }
     let whole = tempfile::Builder::new()
         .prefix(".emuwiz-whole-")
@@ -475,7 +491,9 @@ pub fn to_restore(
         })?;
     }
     if !closed() {
-        return Err("close the emulator first".into());
+        return Err(
+            in_use_why(folder, observer).unwrap_or_else(|| "close the emulator first".into())
+        );
     }
     let id = destination::automatic_id();
     let id = id.trim_start_matches("auto-");
@@ -580,13 +598,84 @@ impl<'a> KeptCopyUse<'a> {
     }
 }
 
+/// The standalone emulator a kept disk of this kind belongs to, by the
+/// file's extension: a kind only that emulator can have in a drive.
+fn owner_of(disk: &Path) -> Option<&'static str> {
+    const AMIGA: &[&str] = &["adf", "adz", "dms", "ipf", "hdf", "hdz"];
+    const COMMODORE: &[&str] = &[
+        "d64", "d71", "d80", "d81", "d82", "g64", "g71", "x64", "p64", "nib", "t64", "tap", "crt",
+        "prg", "p00",
+    ];
+    let extension = disk.extension()?.to_str()?.to_ascii_lowercase();
+    if AMIGA.contains(&extension.as_str()) {
+        Some("fs-uae")
+    } else if COMMODORE.contains(&extension.as_str()) {
+        Some("VICE")
+    } else {
+        None
+    }
+}
+
+/// The standalone emulators that could have these kept disks in use (owner
+/// 2026-12-05): only the one every disk belongs to, so FS-UAE does not hold
+/// up a Commodore disk nor VICE an Amiga one. Disks of a kind that is not
+/// known, of more than one kind, or none to look at: every one of them.
+fn standalone_users(disks: &[PathBuf]) -> Vec<&'static str> {
+    let mut owners = disks.iter().filter(|d| is_progress(d)).map(|d| owner_of(d));
+    match owners.next() {
+        Some(Some(first)) if owners.all(|next| next == Some(first)) => vec![first],
+        _ => vec!["VICE", "fs-uae"],
+    }
+}
+
+/// The name a person knows the scanned emulator by.
+fn shown(emulator: &str) -> &str {
+    match emulator {
+        "fs-uae" => "FS-UAE",
+        other => other,
+    }
+}
+
+/// What is in the way of backing up, restoring or undoing, said so that the
+/// person knows what to close. `None` when nothing is.
+fn explain(
+    (state, emulator, whole_kind): (EmulatorQuiescence, Option<String>, bool),
+) -> Option<String> {
+    let name = emulator.as_deref().map(shown);
+    Some(match (state, name) {
+        (EmulatorQuiescence::Closed, _) => return None,
+        (EmulatorQuiescence::Running, Some("RetroArch")) => "RetroArch is running. EmuWiz cannot tell which game it is playing, so this saved disk is left alone until RetroArch is closed.".into(),
+        (EmulatorQuiescence::Running, Some(name)) if whole_kind => format!("{name} is running, and this is a disk only {name} plays, so it is left alone until {name} is closed. Its progress could otherwise be overwritten while the game is open."),
+        (EmulatorQuiescence::Running, Some(name)) => format!("{name} is running. EmuWiz cannot tell which emulator this saved disk belongs to, so it is left alone until {name} is closed."),
+        (EmulatorQuiescence::Unknown, Some(name)) => format!("EmuWiz could not check whether {name} is running, so this saved disk is left alone."),
+        (EmulatorQuiescence::CardInUse, _) => "A program has this saved disk open. Close the emulator playing it first.".into(),
+        (_, None) => "EmuWiz cannot tell whether an emulator is using this saved disk, so it is left alone.".into(),
+    })
+}
+
+/// Why `folder` cannot be backed up, restored or undone just now, naming the
+/// emulator in the way. `None` when nothing is.
+pub fn in_use_why(folder: &Path, observer: &dyn QuiescenceProvider) -> Option<String> {
+    explain(KeptCopyUse::new(observer, None).check(&binding(folder)))
+}
+
 impl QuiescenceProvider for KeptCopyUse<'_> {
     fn observe(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        self.check(binding).0
+    }
+}
+
+impl KeptCopyUse<'_> {
+    /// Whether the kept folder is free, and when it is not: the emulator in
+    /// the way (`None` when a lease or the folder itself is), and whether
+    /// that emulator was looked for because every disk is of its kind.
+    fn check(&self, binding: &DirectorySaveBinding) -> (EmulatorQuiescence, Option<String>, bool) {
+        let state = |state| (state, None, false);
         let folder = Path::new(&binding.profile);
         let mut paths: Vec<PathBuf> = if folder.exists() {
             match files(folder) {
                 Ok(found) => found.into_iter().map(|(path, _)| path).collect(),
-                Err(_) => return EmulatorQuiescence::Unknown,
+                Err(_) => return state(EmulatorQuiescence::Unknown),
             }
         } else {
             Vec::new()
@@ -602,7 +691,7 @@ impl QuiescenceProvider for KeptCopyUse<'_> {
                     named.prefix(".emuwiz-in-use-").tempfile_in(near).ok()
                 })
             else {
-                return EmulatorQuiescence::Unknown;
+                return state(EmulatorQuiescence::Unknown);
             };
             let file = file.into_temp_path();
             paths.push(file.to_path_buf());
@@ -612,30 +701,61 @@ impl QuiescenceProvider for KeptCopyUse<'_> {
         for path in &paths {
             match CardWriteLease::acquire(path, None) {
                 CardLeaseAttempt::Held(lease) => leases.push(lease),
-                CardLeaseAttempt::Writers => return EmulatorQuiescence::CardInUse,
+                CardLeaseAttempt::Writers => return state(EmulatorQuiescence::CardInUse),
                 CardLeaseAttempt::Changed | CardLeaseAttempt::Unavailable => {
-                    return EmulatorQuiescence::Unknown;
+                    return state(EmulatorQuiescence::Unknown);
                 }
             }
         }
         let (Some(path), Some(lease)) = (paths.first(), leases.first()) else {
-            return EmulatorQuiescence::Unknown;
+            return state(EmulatorQuiescence::Unknown);
         };
-        for emulator in [binding.emulator.as_str(), "VICE"] {
+        // A kept disk that is not in a drive just now is not held open, so
+        // only the scan can see its emulator (owner 2026-12-05). RetroArch
+        // plays every kind and which game it has is not established here;
+        // of the others, only the one the disks belong to. Every emulator
+        // that has played this folder (its row note) and the binding's own
+        // are asked about as well. One the scan has no identity for is
+        // "unknown", never "closed".
+        let standalone = standalone_users(&paths);
+        let whole_kind = standalone.len() == 1;
+        let mut emulators: Vec<String> = std::iter::once("RetroArch")
+            .chain(standalone)
+            .map(str::to_owned)
+            .collect();
+        let played = crate::launch::game_working_copy::read_row_note(folder)
+            .map(|note| note.emulators)
+            .unwrap_or_default();
+        for name in played.into_iter().chain([binding.emulator.clone()]) {
+            // The scan knows FS-UAE by its program name.
+            let name = if name.eq_ignore_ascii_case("FS-UAE") {
+                "fs-uae".to_owned()
+            } else {
+                name
+            };
+            if !name.is_empty()
+                && !emulators
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&name))
+            {
+                emulators.push(name);
+            }
+        }
+        for emulator in emulators {
             let scanned = DirectorySaveBinding {
-                emulator: emulator.into(),
+                emulator: emulator.clone(),
                 profile: path.to_string_lossy().into_owned(),
                 ..binding.clone()
             };
             match self.observer.observe_under_card_lease(&scanned, lease) {
                 EmulatorQuiescence::Closed => {}
-                other => return other,
+                other => return (other, Some(emulator), whole_kind),
             }
         }
         if leases.iter().all(CardWriteLease::intact) {
-            EmulatorQuiescence::Closed
+            state(EmulatorQuiescence::Closed)
         } else {
-            EmulatorQuiescence::CardInUse
+            state(EmulatorQuiescence::CardInUse)
         }
     }
 }
@@ -685,14 +805,16 @@ pub fn for_game(
             if let Err(away) = &connected {
                 last.problem = Some(format!("The backup destination is not available: {away}. Backups are kept in EmuWiz's own folder meanwhile."));
             }
+            let in_use = KeptCopyUse::new(observer, backups.first().map(|b| &b.snapshot))
+                .check(&binding(&folder));
             KeptCopy {
                 disks: disks_in(&folder),
                 unsaved: changed(&folder, &listing, place).unwrap_or(true)
                     || backups.first().is_some_and(|newest| !newest.compatible()),
                 last,
                 bytes: files(&folder).ok().map(|f| f.iter().map(|(_, n)| n).sum()),
-                in_use: KeptCopyUse::new(observer, backups.first().map(|b| &b.snapshot))
-                    .observe(&binding(&folder)),
+                in_use: in_use.0,
+                in_use_why: explain(in_use),
                 journal: newest_journal(&folders.journals, &folder),
                 backups,
                 folder,
@@ -874,9 +996,8 @@ fn add_save_disk_with(
     let _turn = turn(folders)?;
     let earlier = history(game).unwrap_or_default();
     for folder in kept_folders(folders, game, &earlier) {
-        if KeptCopyUse::new(observer, None).observe(&binding(&folder)) != EmulatorQuiescence::Closed
-        {
-            return Err("close the emulator first".into());
+        if let Some(why) = in_use_why(&folder, observer) {
+            return Err(why);
         }
     }
     crate::launch::game_working_copy::add_save_disk(
@@ -936,6 +1057,11 @@ fn make(
     id: Option<String>,
     observer: &dyn QuiescenceProvider,
 ) -> Result<Made, String> {
+    // Said with the emulator's name; the checked snapshot below still
+    // refuses by itself if one starts meanwhile.
+    if let Some(why) = in_use_why(folder, observer) {
+        return Err(why);
+    }
     let automatic = id.is_some();
     let mut instead = None;
     let mut root = folders.snapshots.clone();
@@ -1203,7 +1329,9 @@ pub fn undo(
         super::tree_restore::unsettled(&journal.destination_root, journals);
     }
     if journal.status == TreeRestoreStatus::Published {
-        undo_directory_restore(&journal.journal_path, &provider, now)
+        // `<journal>.undone` first: an earlier saved disk this restore kept
+        // for its Undo is released by it (game_working_earlier::undo_hold).
+        undo_directory_restore_marking(&journal.journal_path, &provider, now, true)
     } else {
         recover_directory_restore(&journal.journal_path, &provider, now)
     }

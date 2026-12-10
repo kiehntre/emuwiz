@@ -145,6 +145,7 @@ fn no_cheats_leaves_the_command_unchanged_even_for_unsupported_targets() {
             platform_id: "SNES".into(),
             core_library: PathBuf::from("/cores/x.so"),
             content_path: PathBuf::from("/library/roms/Game.sfc"),
+            staged_from: None,
         },
     };
     let mut request = base_request(vec![]);

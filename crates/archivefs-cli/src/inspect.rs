@@ -31,7 +31,7 @@ use super::{
     format_platform_detection, inspect_catalogued_game_identity_in_roots,
 };
 
-const USAGE: &str = "usage: inspect <path> [--identity] [--evidence] [--readiness] [--media] [--provenance] [--platform NAME] [--root DIR] [--json]";
+pub(crate) const USAGE: &str = "usage: inspect <path> [--identity] [--evidence] [--readiness] [--media] [--provenance] [--platform NAME] [--root DIR] [--json]";
 
 #[derive(Clone, Copy, Default)]
 struct Views {
@@ -292,9 +292,8 @@ fn category(kind: IdentityKind) -> &'static str {
         AmigaWHDLoad | Ps1Serial | Ps2Serial | PspDiscId | Ps3TitleId | Ps4TitleId
         | Ps4ContentId | SaturnProductNumber | DreamcastProductCode | SegaCdProductCode
         | Pcsx2ExecutableCrc | DolphinGameId | MameMachineName | XbeTitleId | XexTitleId
-        | XexMediaId | ScummVmGameId | ThreeDoDiscId | ThreeDsTitleId | ThreeDsProductCode => {
-            "identity"
-        }
+        | XexMediaId | ScummVmGameId | ThreeDoDiscId | ThreeDsTitleId | ThreeDsProductCode
+        | TosecWholeFileMatch => "identity",
         LooseRomSha256 | LooseRomCanonicalSha256 | PcfxDiscHash => "checksum",
         DolphinRevision
         | DolphinDiscNumber

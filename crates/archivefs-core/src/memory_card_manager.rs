@@ -30,6 +30,7 @@ mod ps2;
 pub mod restore;
 #[cfg(test)]
 mod restore_tests;
+pub mod retention;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -132,6 +133,10 @@ pub struct CardSave {
     /// PS2: last-modified time stored on the card.
     pub modified: Option<String>,
     pub notes: Vec<String>,
+    /// PS2: games cannot find this save because its folder records were
+    /// written wrongly (by EmuWiz before the fix), and EmuWiz can rewrite
+    /// them in a repaired copy of the card.
+    pub repairable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -451,6 +456,26 @@ pub fn import_save_into_copy(
     save_file: &Path,
     new_card: &Path,
 ) -> Result<SaveImport, CardError> {
+    import_into_copy_with(card, save_file, new_card, false)
+}
+
+/// As [`import_save_into_copy`], except that a PS2 save of the same name
+/// already on the card is replaced by the one in `save_file`; every other
+/// save must still be there byte for byte. PS1 cards are refused.
+pub fn import_save_into_copy_replacing(
+    card: &Path,
+    save_file: &Path,
+    new_card: &Path,
+) -> Result<SaveImport, CardError> {
+    import_into_copy_with(card, save_file, new_card, true)
+}
+
+fn import_into_copy_with(
+    card: &Path,
+    save_file: &Path,
+    new_card: &Path,
+    replace: bool,
+) -> Result<SaveImport, CardError> {
     if new_card == card || new_card == save_file {
         return Err(CardError::Refused(
             "the new card must be a different file from the card and the save".into(),
@@ -464,12 +489,19 @@ pub fn import_save_into_copy(
     let report = report_bytes(card, &bytes);
     require_writable_state(&report, "imported into a copy of")?;
     let outcome = match report.format {
+        CardFormat::Ps1Raw | CardFormat::Ps1DexDrive | CardFormat::Ps1Vgs | CardFormat::Ps1Vmp
+            if replace =>
+        {
+            return Err(CardError::Unsupported(
+                "replacing a save is only offered for PS2 cards".into(),
+            ));
+        }
         CardFormat::Ps1Raw | CardFormat::Ps1DexDrive | CardFormat::Ps1Vgs | CardFormat::Ps1Vmp => {
             let save_bytes = read_card_bytes(save_file)?;
             ps1::import_into_copy(card, &bytes, &save_bytes)?
         }
         CardFormat::Ps2WithEcc | CardFormat::Ps2DataOnly => {
-            ps2::import_into_copy(card, &bytes, save_file, new_card)?
+            ps2::import_into_copy(card, &bytes, save_file, new_card, replace)?
         }
         CardFormat::Pcsx2Folder | CardFormat::NotACard => {
             return Err(CardError::Unsupported(

@@ -32,6 +32,11 @@ const MAX_CONFIG_LINES: usize = 8_192;
 const MAX_CONFIG_LINE_BYTES: usize = 8 * 1024;
 const MAX_UNKNOWN_SETTINGS: usize = 256;
 const AMIBERRY_FLATPAK_ID: &str = "com.blitterstudio.amiberry";
+/// Where Amiberry 8.5 saves a profile from its own Configurations panel,
+/// under the home folder: measured for the native and the Flatpak build
+/// (2026-12-05), both write `~/Amiberry/Configurations/<name>.uae`, not the
+/// settings folder's `configs`.
+const AMIBERRY_SAVED_PROFILES: &str = "Amiberry/Configurations";
 const FS_UAE_FLATPAK_ID: &str = "net.fsuae.FS-UAE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +332,16 @@ pub fn discover_amiga_profiles(roots: &AmigaProfileDiscoveryRoots) -> AmigaProfi
         .sort_by(|a, b| (kind_key(a.emulator), &a.root).cmp(&(kind_key(b.emulator), &b.root)));
     candidates.dedup_by(|a, b| a.emulator == b.emulator && a.root == b.root);
     let executables = discover_executables(roots);
+    // The settings folder of each ordinary Amiberry installation; the profiles
+    // saved from Amiberry's own window belong to these, once each.
+    let amiberry_settings = [
+        roots.xdg_config_home.join("amiberry"),
+        roots
+            .home
+            .join(".var/app")
+            .join(AMIBERRY_FLATPAK_ID)
+            .join("config/amiberry"),
+    ];
     let mut profiles = Vec::new();
     let mut warnings = Vec::new();
     for candidate in candidates {
@@ -341,9 +356,51 @@ pub fn discover_amiga_profiles(roots: &AmigaProfileDiscoveryRoots) -> AmigaProfi
         if !candidate.root.exists() && candidate.scope == AmigaProfileScope::User {
             continue;
         }
-        profiles.push(validate_profile(candidate, &executables));
+        let mut profile = validate_profile(candidate, &executables);
+        if profile.emulator == AmigaEmulatorKind::Amiberry
+            && amiberry_settings.contains(&profile.configuration_root)
+        {
+            add_saved_amiberry_profiles(&roots.home.join(AMIBERRY_SAVED_PROFILES), &mut profile);
+        }
+        profiles.push(profile);
     }
     AmigaProfileDiscovery { profiles, warnings }
+}
+
+/// Adds the `.uae` profiles a person saved from Amiberry's own window. Only
+/// this one folder is read, never below it; other files there (Amiberry keeps
+/// `configuration.backup` and its RetroArch file in it) are not profiles.
+fn add_saved_amiberry_profiles(directory: &Path, profile: &mut AmigaProfile) {
+    if !real_dir(directory) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut saved: Vec<PathBuf> = entries
+        .flatten()
+        .take(AMIGA_MAX_PROFILE_FILES * 8)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("uae"))
+                && regular(path)
+        })
+        .collect();
+    saved.sort();
+    for path in saved {
+        if profile.profile_paths.len() >= AMIGA_MAX_PROFILE_FILES {
+            profile.warnings.push(warning(
+                AmigaWarningKind::EntryLimitReached,
+                directory,
+                "per-game profile limit reached",
+            ));
+            break;
+        }
+        if !profile.profile_paths.contains(&path) {
+            profile.profile_paths.push(path);
+        }
+    }
 }
 
 /// Parses caller-supplied version text; discovery itself never executes an emulator.
@@ -1104,6 +1161,37 @@ mod tests {
                 .iter()
                 .any(|profile| profile.installation_type == AmigaInstallationType::Portable)
         );
+    }
+
+    #[test]
+    fn a_profile_saved_from_amiberrys_own_window_is_found_once() {
+        let temp = tempdir().unwrap();
+        let roots = roots(&temp);
+        // What a stock Amiberry 8.5 leaves after Configurations > Save.
+        let settings = roots.xdg_config_home.join("amiberry");
+        let data = roots.xdg_data_home.join("amiberry");
+        let saved = roots.home.join("Amiberry/Configurations");
+        for folder in [&settings, &data, &saved] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(settings.join("amiberry.conf"), "").unwrap();
+        fs::write(saved.join("MyA500.uae"), "chipset=ocs\n").unwrap();
+        fs::write(saved.join("configuration.backup"), "chipset=ocs\n").unwrap();
+        fs::write(saved.join("retroarch.cfg"), "").unwrap();
+        fs::create_dir_all(saved.join("Folder.uae")).unwrap();
+
+        let found = discover_amiga_profiles(&roots);
+        let paths = |root: &Path| {
+            found
+                .profiles
+                .iter()
+                .find(|profile| profile.configuration_root == root)
+                .map(|profile| profile.profile_paths.clone())
+                .unwrap()
+        };
+        assert_eq!(paths(&settings), vec![saved.join("MyA500.uae")]);
+        // The data folder is the same installation: not offered a second time.
+        assert_eq!(paths(&data), Vec::<PathBuf>::new());
     }
 
     #[test]

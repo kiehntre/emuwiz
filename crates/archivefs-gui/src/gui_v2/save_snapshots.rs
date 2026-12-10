@@ -60,6 +60,10 @@ pub(super) struct RecordSnapshots {
     pub(super) emulator_use: Option<EmulatorUseStatus>,
     /// The newest single-file restore that can still be undone.
     pub(super) undoable: Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
+    /// The newest restore of this save when the game was played since: its
+    /// Undo is offered only through an explained step that keeps the newer
+    /// progress first (never the plain Undo).
+    pub(super) played_since: Option<Box<archivefs_core::save_snapshots::SaveRestoreReceipt>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -155,7 +159,7 @@ pub(super) fn snapshot_target(
         game.archive.identity_report.as_ref().ok_or(
             "This game has no verified identity yet, so EmuWiz cannot tie a snapshot to it.",
         )?;
-    let (identity, owner_unproven) = record
+    let identity = record
         .game_identity
         .iter()
         .filter(|identity| identity.status == IdentityStatus::Verified)
@@ -169,18 +173,7 @@ pub(super) fn snapshot_target(
                         && game_identity.kind == identity.kind
                         && game_identity.value.as_deref() == Some(value)
                 })
-                .then(|| {
-                    (
-                        format!("{:?}:{value}", identity.kind),
-                        // A state tied to the game by its file name and the
-                        // time it was written during EmuWiz's run of the
-                        // game: restoring it asks the person to confirm it
-                        // is this game's (review C3, owner 2026-12-04).
-                        identity.provenance.method.starts_with(
-                            archivefs_core::save_library::state_origin::RECORDED_BY_RUN,
-                        ),
-                    )
-                })
+                .then(|| format!("{:?}:{value}", identity.kind))
         })
         .ok_or(
             "This save does not share a verified identity with this game, so EmuWiz will not snapshot it here.",
@@ -190,7 +183,7 @@ pub(super) fn snapshot_target(
         emulator: record.emulator,
         game_identity: identity,
         platform: game.platform.clone(),
-        owner_unproven,
+        owner_unproven: false,
     })
 }
 
@@ -275,6 +268,15 @@ pub(super) fn load_history(
                         .filter(|_| super::single_file_restore::restorable(target))
                         .and_then(|(receipts, backups)| {
                             super::single_file_restore::undoable_receipt(
+                                receipts,
+                                backups,
+                                &target.location.path,
+                            )
+                        }),
+                    played_since: receipt_roots
+                        .filter(|_| super::single_file_restore::restorable(target))
+                        .and_then(|(receipts, backups)| {
+                            super::single_file_restore::played_since_receipt(
                                 receipts,
                                 backups,
                                 &target.location.path,
@@ -644,6 +646,7 @@ pub(super) fn show(
         }
     }
     let undoable = record_snapshots.undoable.clone();
+    let played_since = record_snapshots.played_since.clone();
     let emulator_use = record_snapshots.emulator_use;
     let create_allowed = !busy && emulator_use == Some(EmulatorUseStatus::NotDetected);
     let mut start = false;
@@ -659,11 +662,38 @@ pub(super) fn show(
         }
     });
     if restorable {
+        // The game was played since the restore this page still shows as
+        // just done: its plain Undo would only refuse, so it and its
+        // "restored" message give way to the explained Undo.
+        if undoable.is_none()
+            && played_since.is_some()
+            && matches!(
+                &app.saves_states.single_file.flow,
+                super::single_file_restore::Flow::Done { target: done, undone: false, .. }
+                    if done.location.path == target.location.path
+            )
+        {
+            app.saves_states.single_file.flow = super::single_file_restore::Flow::Idle;
+            app.saves_states.single_file.feedback = None;
+        }
         let idle = matches!(
             app.saves_states.single_file.flow,
             super::single_file_restore::Flow::Idle
         );
         if idle
+            && undoable.is_none()
+            && let Some(receipt) = played_since
+            && ui
+                .add_enabled(!restore_busy, egui::Button::new("Undo last restore…"))
+                .on_hover_text("You have played this game since the last EmuWiz restore. This shows what would be replaced, and keeps your newer progress in a verified backup first.")
+                .clicked()
+        {
+            app.saves_states.single_file.flow =
+                super::single_file_restore::Flow::ConfirmNewer {
+                    receipt,
+                    target: Box::new(target.clone()),
+                };
+        } else if idle
             && let Some(receipt) = undoable
             && ui
                 .add_enabled(!restore_busy, egui::Button::new("Undo last restore"))

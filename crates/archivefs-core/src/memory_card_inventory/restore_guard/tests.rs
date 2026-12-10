@@ -1019,3 +1019,251 @@ fn an_undo_target_replaced_at_the_last_instant_is_swapped_back_untouched() {
 mod lease_regressions;
 #[path = "review_regressions.rs"]
 mod review_regressions;
+
+/// Found live 2026-12-05: another session's Game Boy game in RetroArch made
+/// a PCSX2 memory-card change refuse. For a PlayStation card, a RetroArch
+/// seen in full with only other machines' cores loaded is not counted;
+/// everything short of that proof still is.
+#[test]
+fn a_retroarch_playing_another_machine_does_not_stop_a_playstation_card_change() {
+    use super::proc_scan::RETROARCH_FOR_PLAYSTATION_CARDS;
+    let world = World::new();
+    let map = |core: &str| {
+        format!(
+            "7f00-7f10 r-xp 00000000 08:01 1 /usr/bin/retroarch\n\
+             7f20-7f30 r-xp 00000000 08:01 2 /home/a b/cores/{core}_libretro.so\n"
+        )
+    };
+    let retroarch = |maps: Option<String>, with_exe: bool| {
+        let root = fake_proc(&[(
+            "200",
+            "retroarch",
+            "/usr/bin/retroarch -L /cores/gambatte_libretro.so game.gb",
+            None,
+        )]);
+        let dir = root.path().join("200");
+        if with_exe {
+            std::os::unix::fs::symlink("/usr/bin/retroarch", dir.join("exe")).unwrap();
+        }
+        if let Some(maps) = maps {
+            fs::write(dir.join("maps"), maps).unwrap();
+        }
+        root
+    };
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    let card = RETROARCH_FOR_PLAYSTATION_CARDS;
+
+    // A Game Boy core is loaded, and everything about the process is seen.
+    let game_boy = retroarch(Some(map("gambatte")), true);
+    assert_eq!(ask(game_boy.path(), card), EmulatorQuiescence::Closed);
+    // The same process still counts for RetroArch's own saves.
+    assert_eq!(
+        ask(game_boy.path(), "retroarch"),
+        EmulatorQuiescence::Running
+    );
+
+    // Started with a Game Boy core, but a PlayStation core is loaded now.
+    for core in [
+        "pcsx2",
+        "pcsx_rearmed",
+        "mednafen_psx_hw",
+        "swanstation",
+        "play",
+    ] {
+        let playstation = retroarch(Some(map(core)), true);
+        assert_eq!(
+            ask(playstation.path(), card),
+            EmulatorQuiescence::Running,
+            "{core}"
+        );
+    }
+    // A core this list does not know (a PlayStation core by another name).
+    let unknown = retroarch(Some(map("rustation")), true);
+    assert_eq!(ask(unknown.path(), card), EmulatorQuiescence::Running);
+    // Two cores mapped, one of them unknown.
+    let both = retroarch(Some(map("gambatte") + &map("rustation")), true);
+    assert_eq!(ask(both.path(), card), EmulatorQuiescence::Running);
+    // No core loaded (the menu), no memory map, or no program file to see.
+    let menu = retroarch(
+        Some("7f00-7f10 r-xp 00000000 08:01 1 /usr/bin/retroarch\n".into()),
+        true,
+    );
+    assert_eq!(ask(menu.path(), card), EmulatorQuiescence::Running);
+    let no_map = retroarch(None, true);
+    assert_eq!(ask(no_map.path(), card), EmulatorQuiescence::Running);
+    let no_exe = retroarch(Some(map("gambatte")), false);
+    assert_eq!(ask(no_exe.path(), card), EmulatorQuiescence::Running);
+
+    // A program holding the card itself is never cleared by this.
+    let holder = fake_proc(&[(
+        "201",
+        "retroarch",
+        "/usr/bin/retroarch -L /cores/gambatte_libretro.so game.gb",
+        Some(&world.card),
+    )]);
+    let dir = holder.path().join("201");
+    std::os::unix::fs::symlink("/usr/bin/retroarch", dir.join("exe")).unwrap();
+    fs::write(dir.join("maps"), map("gambatte")).unwrap();
+    assert_eq!(ask(holder.path(), card), EmulatorQuiescence::CardInUse);
+}
+
+/// Found by MERCURY 2026-12-05 (code reading): an emulator the scan has no
+/// identity for was looked for as PCSX2, so it read "closed" while running
+/// with the file loaded and shut. It can never be called closed.
+#[test]
+fn an_emulator_the_scan_does_not_know_is_never_called_closed() {
+    let world = World::new();
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    // The emulator runs, does not hold the file, and is not PCSX2.
+    let running = fake_proc(&[("300", "cap32", "/usr/bin/cap32 disk.dsk", None)]);
+    // (Caprice32, Amiberry and Atari800 were in this list until they got
+    // measured identities of their own: see the test below.)
+    for unknown in ["fs-uae-not-listed-here", "something new", ""] {
+        assert_eq!(
+            ask(running.path(), unknown),
+            EmulatorQuiescence::Unknown,
+            "{unknown:?}"
+        );
+    }
+    // The known labels still answer for themselves.
+    for known in ["pcsx2", "PCSX2", "retroarch", "duckstation", "vice"] {
+        assert_eq!(
+            ask(running.path(), known),
+            EmulatorQuiescence::Closed,
+            "{known}"
+        );
+    }
+}
+
+/// Owner instruction on process identity (2026-12-05): measured identities
+/// for the emulators that write a kept disk in place, on the same mechanism.
+/// Each name below was read from a running instance (`comm`, first argument
+/// and executable); the FUSE-mounted AppImage path is by reading, not
+/// measured.
+#[test]
+fn the_computer_emulators_are_recognised_by_their_measured_names_and_by_nothing_else() {
+    let world = World::new();
+    let ask = |root: &Path, emulator: &str| {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = emulator.into();
+        ProcScanQuiescence::with_root(root.to_path_buf()).observe(&binding)
+    };
+    // Running without the kept disk open (the disk is not inserted): still
+    // "running", for the emulator asked about and for no other.
+    for (label, comm, cmdline) in [
+        ("Amiberry", "amiberry", "/usr/bin/amiberry"),
+        ("Amiberry", "amiberry", "amiberry"),
+        (
+            "Amiberry",
+            "Amiberry-8.5.0-",
+            "/home/p/Amiberry-8.5.0-x86_64.AppImage",
+        ),
+        ("Atari800", "atari800", "/usr/bin/atari800 disk.atr"),
+        (
+            "Atari800",
+            "Atari800-7.2.1-",
+            "/home/p/Atari800-7.2.1-x86_64.AppImage",
+        ),
+        ("Caprice32", "cap32", "/usr/bin/cap32 disk.dsk"),
+        ("DOSBox", "dosbox", "/usr/bin/dosbox -conf dosbox.conf"),
+    ] {
+        let running = fake_proc(&[("300", comm, cmdline, None)]);
+        assert_eq!(
+            ask(running.path(), label),
+            EmulatorQuiescence::Running,
+            "{label} as {comm}"
+        );
+        for other in ["Amiberry", "Atari800", "Caprice32", "DOSBox"] {
+            if other != label {
+                assert_eq!(
+                    ask(running.path(), other),
+                    EmulatorQuiescence::Closed,
+                    "{other} while {comm} runs"
+                );
+            }
+        }
+    }
+    // The Amiberry AppImage's emulator process: called `AppRun`, started as
+    // `…/AppRun`, executable `…/usr/bin/amiberry` (measured extracted; the
+    // mounted form `/tmp/.mount_*/usr/bin/amiberry` by reading).
+    for exe in [
+        "/home/p/tmp/appimage_extracted_5c32/usr/bin/amiberry",
+        "/tmp/.mount_AmiberXYZ/usr/bin/amiberry",
+    ] {
+        let app = fake_proc(&[("301", "AppRun", "/x/AppRun", None)]);
+        std::os::unix::fs::symlink(exe, app.path().join("301/exe")).unwrap();
+        assert_eq!(
+            ask(app.path(), "Amiberry"),
+            EmulatorQuiescence::Running,
+            "{exe}"
+        );
+        // Another AppImage's `AppRun` is not Amiberry, and `AppRun` alone
+        // is nobody.
+        assert_eq!(ask(app.path(), "Atari800"), EmulatorQuiescence::Closed);
+    }
+    let some_app = fake_proc(&[("302", "AppRun", "/x/AppRun", None)]);
+    std::os::unix::fs::symlink(
+        "/tmp/.mount_x/usr/bin/other",
+        some_app.path().join("302/exe"),
+    )
+    .unwrap();
+    assert_eq!(ask(some_app.path(), "Amiberry"), EmulatorQuiescence::Closed);
+    // The Flathub build of Amiberry, by its launcher's arguments.
+    let flatpak = fake_proc(&[(
+        "303",
+        "bwrap",
+        "flatpak run com.blitterstudio.amiberry",
+        None,
+    )]);
+    assert_eq!(ask(flatpak.path(), "Amiberry"), EmulatorQuiescence::Running);
+    // Atari800 and Caprice32 have no Flatpak: no id of theirs matches a
+    // launcher, an empty argument or anything else.
+    let unrelated = fake_proc(&[("304", "bwrap", "flatpak run org.example.Other", None)]);
+    for label in ["Atari800", "Caprice32"] {
+        assert_eq!(ask(unrelated.path(), label), EmulatorQuiescence::Closed);
+    }
+    // Nothing of theirs running at all: closed.
+    let quiet = fake_proc(&[("305", "bash", "bash -l", None)]);
+    for label in ["Amiberry", "Atari800", "Caprice32", "DOSBox"] {
+        assert_eq!(
+            ask(quiet.path(), label),
+            EmulatorQuiescence::Closed,
+            "{label}"
+        );
+    }
+}
+
+/// An emulator that has no Flatpak (Atari800, Caprice32) carries an id that
+/// nothing can contain: an unrelated `flatpak run`, or a launcher with an
+/// empty argument, is never taken for it.
+#[test]
+fn an_emulator_without_a_flatpak_is_not_matched_by_an_unrelated_flatpak_run() {
+    let world = World::new();
+    let unrelated = fake_proc(&[
+        ("310", "bwrap", "flatpak run org.example.Other", None),
+        (
+            "311",
+            "flatpak",
+            "flatpak run  com.blitterstudio.amiberry",
+            None,
+        ),
+        ("312", "bwrap", "bwrap --args 41 -- other", None),
+    ]);
+    for label in ["Atari800", "Caprice32"] {
+        let mut binding = ps2_card_binding(&world.card, "SAVE");
+        binding.emulator = label.into();
+        assert_eq!(
+            ProcScanQuiescence::with_root(unrelated.path().to_path_buf()).observe(&binding),
+            EmulatorQuiescence::Closed,
+            "{label}"
+        );
+    }
+}

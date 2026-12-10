@@ -24,6 +24,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         retry_later: 0,
         held: None,
         backup_taken: None,
+        plan_kept: false,
     }
 }
 
@@ -200,6 +201,33 @@ fn a_closed_writer_gate_or_a_failure_waits_longer_and_says_why() {
 }
 
 #[test]
+fn a_process_it_cannot_inspect_is_said_plainly_with_the_raw_text_kept_for_advanced() {
+    let raw = "cannot inspect running process /proc/1873 ('python3'): Permission denied (os error 13); journal work is disabled. Nothing was changed";
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Gate(raw.into())),
+            ..Default::default()
+        })
+    });
+    let line = state.status_line();
+    assert!(line.contains("cannot check whether another copy of it is running"));
+    assert!(!line.contains("/proc/1873") && !line.contains("os error"));
+    assert_eq!(state.problem_details.as_deref(), Some(raw));
+    // A reason already in plain words is shown as it is, with no details.
+    run(&mut state, t0, |_, _, _| {
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Gate("an older EmuWiz is running".into())),
+            ..Default::default()
+        })
+    });
+    assert!(state.status_line().contains("an older EmuWiz is running"));
+    assert!(state.problem_details.is_none());
+}
+
+#[test]
 fn progress_is_shown_while_a_pass_runs() {
     let mut state = State::default();
     let t0 = Instant::now();
@@ -325,4 +353,119 @@ fn the_window_wakes_itself_for_pending_passes_on_any_page() {
     state.set_enabled(false, t0);
     state.resume(t0);
     assert_eq!(state.wake_after(t0), None, "switched off");
+}
+
+/// Loading pictures and checking setup or emulator readiness neither read
+/// nor change the library: they never hold automatic identification back,
+/// however long they run. A job that does work on the library still does.
+#[test]
+fn display_work_does_not_hold_it_back_but_library_work_does() {
+    use super::super::activity::Activity;
+    use super::super::routes::{Route, Section};
+    let mut activity = Activity::default();
+    let pictures = activity.queue("Loading artwork", Route::Section(Section::Games), true);
+    activity.not_library_work(pictures);
+    activity.start(pictures);
+    let setup = activity.queue(
+        "Checking EmuWiz setup",
+        Route::Section(Section::Setup),
+        false,
+    );
+    activity.not_library_work(setup);
+    assert_eq!(activity.active(), 2, "both still show in Activity");
+    assert!(!activity.library_work_active());
+    let scan = activity.queue(
+        "Scanning your game folders",
+        Route::Section(Section::Games),
+        true,
+    );
+    assert!(
+        activity.library_work_active(),
+        "unmarked jobs are library work"
+    );
+    activity.finish(scan, "Done.".into(), None);
+    assert!(!activity.library_work_active());
+
+    // The application's own answer, with the display jobs it starts itself.
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.load_job = None;
+    app.scan_job = None;
+    for id in app.activity.jobs.keys().copied().collect::<Vec<_>>() {
+        app.activity.finish(id, "Done.".into(), None);
+    }
+    let pictures = app
+        .activity
+        .queue("Loading artwork", Route::Section(Section::Games), true);
+    app.activity.not_library_work(pictures);
+    app.activity.start(pictures);
+    assert!(
+        !app.other_library_work(),
+        "pictures loading does not hold it back"
+    );
+    let job = app.activity.queue(
+        "Moving the duplicate copy",
+        Route::Section(Section::Games),
+        false,
+    );
+    app.activity.start(job);
+    assert!(app.other_library_work(), "library work does");
+}
+
+/// A run keeps its plans between passes only until the library is read
+/// again for another reason (a scan, a catalogue change): then the next pass
+/// plans afresh, and a pass that was running meanwhile cannot put back what
+/// it planned before.
+#[test]
+fn another_reload_drops_the_kept_plans_and_a_running_pass_cannot_restore_them() {
+    use archivefs_core::dat::auto_identify::AutoPassPlans;
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    let shared = state.plans();
+    let (taken, generation) = shared.lock().unwrap().take();
+    assert!(taken.is_none());
+    shared
+        .lock()
+        .unwrap()
+        .put_back(Some(AutoPassPlans::default()), generation);
+    assert!(
+        shared.lock().unwrap().is_kept(),
+        "a finished pass keeps the rest"
+    );
+
+    // Its own reload after saving keeps them.
+    state.saved = true;
+    assert!(state.take_saved());
+    state.tick(
+        t0,
+        Frame {
+            loading: true,
+            ..ready()
+        },
+    );
+    state.tick(t0, ready());
+    assert!(
+        shared.lock().unwrap().is_kept(),
+        "its own reload keeps the plans"
+    );
+
+    // A pass takes them; meanwhile a scan reloads the library.
+    let (_, generation) = shared.lock().unwrap().take();
+    state.tick(
+        t0,
+        Frame {
+            loading: true,
+            ..ready()
+        },
+    );
+    state.tick(t0, ready());
+    shared
+        .lock()
+        .unwrap()
+        .put_back(Some(AutoPassPlans::default()), generation);
+    assert!(
+        !shared.lock().unwrap().is_kept(),
+        "plans from before the reload are not put back"
+    );
 }

@@ -1,7 +1,8 @@
 //! "Where is my space going?": a read-only storage review. Classification,
 //! eligibility and savings come only from the core storage-health analysis and
 //! the conversion-tool capability probe; this file groups and presents them.
-//! Nothing here converts, moves or deletes; the only actions are navigation.
+//! Nothing here converts, moves or deletes; the actions are navigation and
+//! the confirmed RVZ conversion that `storage_recompress` owns.
 use super::{App, Route, Section, backend::Command, library::SharedLibrary};
 use crate::ui::theme;
 use archivefs_core::storage_conversion::{
@@ -91,6 +92,8 @@ pub(super) struct StorageReview {
     pub totals: BTreeMap<Group, GroupTotals>,
     pub tools: Vec<String>,
     pub notes: Vec<String>,
+    /// GameCube/Wii ISO files that can become RVZ (see `storage_recompress`).
+    pub recompress: super::storage_recompress::Offer,
 }
 
 fn estimate_label(kind: StorageEstimateKind) -> &'static str {
@@ -285,7 +288,9 @@ pub(super) fn inputs(library: &SharedLibrary) -> Vec<StorageHealthInput> {
 
 pub(super) fn analyse(library: &SharedLibrary) -> StorageReview {
     let report = analyze_storage_health(&inputs(library));
-    project(&report, &probe_conversion_tools())
+    let mut review = project(&report, &probe_conversion_tools());
+    review.recompress = super::storage_recompress::offer(library);
+    review
 }
 
 // ---- UI side -------------------------------------------------------------
@@ -297,6 +302,7 @@ pub(super) struct StorageState {
     pub failed: bool,
     /// Identity of the library the review was computed for.
     pub for_library: usize,
+    pub recompress: super::storage_recompress::State,
 }
 
 impl StorageState {
@@ -373,7 +379,7 @@ impl App {
                 "The library changed. Wait for the new check before relying on space estimates.",
             );
         }
-        ui.label("This review measures your catalogue and checks which files could be stored more compactly. Nothing is changed, converted or deleted here.");
+        ui.label("This review measures your catalogue and checks which files could be stored more compactly. Nothing is changed unless you choose an action and confirm it.");
         ui.horizontal_wrapped(|ui| {
             if self.storage.job.is_some() {
                 ui.spinner();
@@ -403,6 +409,7 @@ impl App {
                 ui.small(format!("{unmeasured} compressible item(s) have no measurable saving yet and aren't counted."));
             }
         });
+        self.recompress_card(ui, &review.recompress);
         for group in Group::ALL {
             let Some(totals) = review.totals.get(&group) else {
                 continue;

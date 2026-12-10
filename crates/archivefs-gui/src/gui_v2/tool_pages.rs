@@ -8,6 +8,7 @@ use super::routes::ToolPage;
 
 mod arcade_shelf;
 mod openrct2;
+mod rpcs3_installed;
 mod vita3k_titles;
 
 #[derive(Default)]
@@ -28,11 +29,13 @@ pub(super) struct ToolPagesState {
     pub database: super::database_status_page::DatabaseStatusState,
     pub scan_history: super::scan_history::ScanHistoryState,
     pub save_continuity: super::save_continuity_page::State,
+    pub played_filter: super::played_page::Filter,
     pub alternative_provider_preview: super::alternative_provider_preview::State,
     pub netplay: super::netplay_preview::State,
     pub cheat_extras: super::cheat_extras_page::CheatExtrasState,
     pub arcade_shelf: arcade_shelf::State,
     pub vita3k_titles: vita3k_titles::State,
+    pub rpcs3_installed: rpcs3_installed::State,
     pub openrct2: openrct2::State,
     #[cfg(target_os = "linux")]
     pub relocation: super::relocation_page::State,
@@ -55,11 +58,13 @@ impl ToolPagesState {
             database: super::database_status_page::DatabaseStatusState::live(),
             scan_history: super::scan_history::ScanHistoryState::live(),
             save_continuity: super::save_continuity_page::State::live(),
+            played_filter: Default::default(),
             alternative_provider_preview: Default::default(),
             netplay: Default::default(),
             cheat_extras: Default::default(),
             arcade_shelf: Default::default(),
             vita3k_titles: Default::default(),
+            rpcs3_installed: Default::default(),
             openrct2: Default::default(),
             #[cfg(target_os = "linux")]
             relocation: Default::default(),
@@ -97,6 +102,7 @@ impl App {
             ToolPage::ProfileSettings => {
                 super::profile_settings_preview::show(ui, &mut self.tools.profile_settings_preview)
             }
+            ToolPage::Graphics => self.graphics_page(ui),
             ToolPage::WhdloadOptions => {
                 super::whdload_option_preview::show(ui, &mut self.tools.whdload_option_preview)
             }
@@ -136,6 +142,7 @@ impl App {
                 let upgrading = state.upgrading();
                 let scan_job = super::scan_history::session_scan_job(&self.activity, self.scan_job);
                 super::scan_history::show(ui, &mut self.tools.scan_history, scan_job, upgrading);
+                ui.horizontal_wrapped(|ui| self.show_scan_pause(ui, false));
                 // Kept until no other load is in flight, so the reload is not lost.
                 if self.load_job.is_none()
                     && std::mem::take(&mut self.tools.database.library_changed)
@@ -160,6 +167,7 @@ impl App {
             ToolPage::LibraryViews => self.library_views_page(ui),
             ToolPage::ArcadeShelf => self.arcade_shelf_page(ui),
             ToolPage::Vita3kTitles => self.vita3k_titles_page(ui),
+            ToolPage::Rpcs3Installed => self.rpcs3_installed_page(ui),
             ToolPage::FolderCheck => self.folder_check_page(ui),
             ToolPage::Relocation => {
                 #[cfg(target_os = "linux")]
@@ -183,6 +191,19 @@ impl App {
                 }
             }
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
+            ToolPage::RecentlyPlayed => self.recently_played_page(ui),
+            ToolPage::ModsPatches => {
+                if let Some(route) = super::mods_patches::show(ui) {
+                    self.go(route);
+                }
+            }
+            ToolPage::ResearchCentre => self.research_centre(ui),
+            ToolPage::RosettaMuseum => self.rosetta_museum(ui),
+            ToolPage::WhatsNew => {
+                if let Some(route) = super::whats_new::show(ui) {
+                    self.go(route);
+                }
+            }
             ToolPage::HexWorkshop => super::hex_workshop::show(ui, &mut self.tools.hex_workshop),
             ToolPage::GameRecovery => {
                 use super::game_recovery::{Request, show};

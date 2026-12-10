@@ -8,7 +8,7 @@ use eframe::egui;
 
 use super::App;
 use super::library::Library;
-use super::routes::{Route, Section};
+use super::routes::Route;
 use crate::rom_organisation_page::scope::{OrganisationScope, ScopedGame};
 use crate::ui::{components as widgets, theme};
 
@@ -17,6 +17,8 @@ pub(super) fn scoped_games<'a>(
     games: impl Iterator<Item = &'a super::library::Game>,
 ) -> Vec<ScopedGame> {
     games
+        // An installed game is never in a rename or organise scope.
+        .filter(|game| !game.is_installed_game())
         .map(|game| ScopedGame {
             archive_id: game.archive.id,
             path: game.archive.absolute_path.clone(),
@@ -60,22 +62,12 @@ impl App {
                 .set_mode(OrganisationMode::RenameInPlace);
         }
         self.organisation.view = super::organisation::OrganisationView::VerifiedGames;
+        self.go(Route::RenameGames);
     }
 
-    /// Opens Rename verified games with this scope.
+    /// Opens Rename Games with this scope.
     pub(super) fn open_bulk_rename(&mut self, scope: OrganisationScope) {
-        if !self.organisation_may_change() {
-            self.library_selection.notice = Some(
-                "Organise & Export is busy. Rename the selection when the current job has finished."
-                    .into(),
-            );
-            return;
-        }
-        self.canonical_organisation
-            .ensure_mode(OrganisationMode::RenameInPlace);
-        self.canonical_organisation.set_scope(Some(scope));
-        self.organisation.view = super::organisation::OrganisationView::VerifiedGames;
-        self.go(Route::Section(Section::Build));
+        self.open_rename_games(scope);
     }
 
     /// The "What to include" card above the rename preview.

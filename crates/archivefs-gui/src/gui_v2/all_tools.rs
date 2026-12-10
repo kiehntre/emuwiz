@@ -146,6 +146,33 @@ pub(super) fn groups() -> Vec<ToolGroup> {
     games.tools.insert(
         0,
         Tool {
+            route: Route::Tool(ToolPage::WhatsNew),
+            title: ToolPage::WhatsNew.title(),
+            purpose: ToolPage::WhatsNew.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        1,
+        Tool {
+            route: Route::Tool(ToolPage::RecentlyPlayed),
+            title: ToolPage::RecentlyPlayed.title(),
+            purpose: ToolPage::RecentlyPlayed.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        2,
+        Tool {
+            route: Route::Tool(ToolPage::ModsPatches),
+            title: ToolPage::ModsPatches.title(),
+            purpose: ToolPage::ModsPatches.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        3,
+        Tool {
             route: Route::BrowsePlay,
             title: "Browse & Play",
             purpose: "Browse your games. Select one to see what you can do next.",
@@ -157,8 +184,8 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         &[S::Check, S::DatVerification, S::Dat],
     );
     verification.tools.push(Tool {
-        route: Route::QuickRename,
-        title: "Rename verified games",
+        route: Route::RenameGames,
+        title: "Rename Games",
         purpose: "Rename files to their verified catalogue names after a preview; Undo available.",
         safety: ToolSafety::AsksFirst,
     });
@@ -193,6 +220,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         route: Route::Tool(ToolPage::Vita3kTitles),
         title: ToolPage::Vita3kTitles.title(),
         purpose: ToolPage::Vita3kTitles.purpose(),
+        safety: ToolSafety::OpensElsewhere,
+    });
+    games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Rpcs3Installed),
+        title: ToolPage::Rpcs3Installed.title(),
+        purpose: ToolPage::Rpcs3Installed.purpose(),
         safety: ToolSafety::OpensElsewhere,
     });
     games.tools.push(Tool {
@@ -256,6 +289,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         title: ToolPage::ProfileSettings.title(),
         purpose: ToolPage::ProfileSettings.purpose(),
         safety: ToolSafety::LookingOnly,
+    });
+    games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Graphics),
+        title: ToolPage::Graphics.title(),
+        purpose: ToolPage::Graphics.purpose(),
+        safety: ToolSafety::AsksFirst,
     });
     storage.tools.push(Tool {
         route: Route::Tool(ToolPage::OpticalCompare),
@@ -369,6 +408,15 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         purpose: ToolPage::SaveContinuity.purpose(),
         safety: ToolSafety::LookingOnly,
     });
+    // ROSETTA: the Museum only reads; the Research Centre starts nothing until Start is pressed.
+    for page in [ToolPage::RosettaMuseum, ToolPage::ResearchCentre] {
+        cheats.tools.push(Tool {
+            route: Route::Tool(page),
+            title: page.title(),
+            purpose: page.purpose(),
+            safety: ToolSafety::LookingOnly,
+        });
+    }
     vec![
         games,
         verification,
@@ -628,7 +676,7 @@ mod tests {
         assert_eq!(routes.len(), total, "a location is listed twice");
         // Browse & Play and Quick Rename are locations without a section.
         assert!(routes.contains(&format!("{:?}", Route::BrowsePlay)));
-        assert!(routes.contains(&format!("{:?}", Route::QuickRename)));
+        assert!(routes.contains(&format!("{:?}", Route::RenameGames)));
     }
 
     #[test]
@@ -665,13 +713,13 @@ mod tests {
         assert_eq!(shown(&state), 0);
         state.query.clear();
         state.filter = ToolFilter::OpensElsewhere;
-        // The specialist-window tool and the Vita3K and OpenRCT2 launchers,
-        // which start an external window.
-        assert_eq!(shown(&state), 3);
+        // The specialist-window tool and the Vita3K, OpenRCT2 and installed
+        // RPCS3 game launchers, which start an external window.
+        assert_eq!(shown(&state), 4);
         state.filter = ToolFilter::LookingOnly;
         let looking = shown(&state);
         state.filter = ToolFilter::AsksFirst;
-        assert_eq!(looking + shown(&state) + 3, all);
+        assert_eq!(looking + shown(&state) + 4, all);
     }
 
     #[test]

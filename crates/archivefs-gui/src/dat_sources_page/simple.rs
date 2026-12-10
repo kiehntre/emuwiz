@@ -209,6 +209,51 @@ fn row_ready(row: &DatSourceRowView) -> bool {
     row_metadata_ready(row) && Path::new(&row.path).exists()
 }
 
+/// Where arcade verification stands, for the card and the Identify page to
+/// word. The one button for every state but `Ready` and `NoCatalogue` is
+/// `DatSourcesPageAction::SetUpArcadeVerification`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArcadeSetupState {
+    /// A check is running now.
+    Running,
+    /// A checked MAME arcade catalogue has the Arcade system: nothing to do.
+    Ready,
+    /// A checked MAME arcade catalogue exists but has no system yet.
+    NeedsSystem,
+    /// A MAME catalogue is installed but not (or no longer) checked.
+    NeedsCheck,
+    /// No MAME catalogue is installed: add one (Import or Add source).
+    NoCatalogue,
+}
+
+pub(crate) fn arcade_setup_state(view: &DatSourcesPageView) -> ArcadeSetupState {
+    if view.background_busy {
+        return ArcadeSetupState::Running;
+    }
+    let verified: Vec<_> = view
+        .rows
+        .iter()
+        .filter(|row| row.arcade_verification.is_some() && row_ready(row))
+        .collect();
+    if verified
+        .iter()
+        .any(|row| same_system(row.platform_id.as_deref(), "Arcade"))
+    {
+        return ArcadeSetupState::Ready;
+    }
+    if !verified.is_empty() {
+        return ArcadeSetupState::NeedsSystem;
+    }
+    if view
+        .rows
+        .iter()
+        .any(|row| row.enabled && row.display_name.to_ascii_lowercase().contains("mame"))
+    {
+        return ArcadeSetupState::NeedsCheck;
+    }
+    ArcadeSetupState::NoCatalogue
+}
+
 pub(super) fn arcade_ready_count(view: &DatSourcesPageView) -> usize {
     view.rows
         .iter()

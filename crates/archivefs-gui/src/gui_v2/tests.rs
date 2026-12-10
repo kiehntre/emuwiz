@@ -94,13 +94,16 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         game_dat_check: Default::default(),
         session_checks: (None, None),
         saved_recheck: Default::default(),
+        scan_pause: Default::default(),
         auto_identify: Default::default(),
+        dat_auto_update: Default::default(),
         folder_check: Default::default(),
         hasheous_check: Default::default(),
         indices: Vec::new(),
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        rename_games: Default::default(),
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
@@ -133,6 +136,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         interacted: false,
         loaded: true,
         library_failure: None,
+        library_repair: Default::default(),
         notice: None,
         handoff_status: None,
         confirm_scan: false,
@@ -142,6 +146,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        library_folders: Default::default(),
+        identify_games: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
@@ -179,18 +185,24 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         database_recovery: Default::default(),
         duckstation_history: Default::default(),
         retroarch_cheat_history: Default::default(),
+        link_repair_history: Default::default(),
         recently_played: Default::default(),
+        play_history: Default::default(),
         canonical_organisation_generation: 0,
         canonical_organisation_history: Vec::new(),
         mods: super::mods::ModsPageState::default(),
         finder_leave: None,
         native_workflows: None,
         game_cheats: Default::default(),
+        cheats_centre: Default::default(),
+        rosetta: Default::default(),
         environment: None,
+        settings_expand_all: false,
         environment_job: None,
         setup_actions: Default::default(),
         welcome_dismissed: false,
         beginner_hints_enabled: true,
+        amiga_display: Default::default(),
         doctor_platform: None,
         doctor_picker: Default::default(),
         guidance: super::guidance::GuidanceState::default(),
@@ -198,6 +210,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         converter: crate::optical_conversion_page::OpticalConversionPageState::default(),
         archive_inspector: super::archive_inspector::ArchiveInspectorPageState::default(),
         bezel: super::bezel::BezelPanelState::default(),
+        picture_style: super::picture_style::PictureStyleState::default(),
+        ps2_style: super::ps2_style::Ps2StyleState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
@@ -443,6 +457,26 @@ fn gui_v2_quick_rename_is_a_native_dat_child_route() {
         );
     }
     assert!(!strings.iter().any(|value| value == "Organisation mode"));
+}
+
+#[test]
+fn gui_v2_rename_games_has_its_own_title_and_no_generic_games_header() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.router.current = Route::RenameGames;
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings.iter().any(|value| value == "Rename Games"),
+        "{strings:?}"
+    );
+    // The shared section header ("Games" and its tip) would repeat the title.
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("The full catalogue list")),
+        "{strings:?}"
+    );
 }
 
 #[test]
@@ -757,6 +791,25 @@ pub(super) fn text(output: &egui::FullOutput) -> Vec<String> {
     texts
 }
 
+/// Every drawn text with its top edge, for failure messages.
+pub(super) fn all_text_tops(output: &egui::FullOutput) -> Vec<(String, i32)> {
+    fn gather(shape: &egui::Shape, output: &mut Vec<(String, i32)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let short: String = text.galley.text().chars().take(28).collect();
+                output.push((short, text.pos.y as i32));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| gather(shape, output)),
+            _ => {}
+        }
+    }
+    let mut tops = Vec::new();
+    for shape in &output.shapes {
+        gather(&shape.shape, &mut tops);
+    }
+    tops
+}
+
 pub(super) fn text_bounds(output: &egui::FullOutput, wanted: &str) -> Vec<egui::Rect> {
     fn gather(shape: &egui::Shape, wanted: &str, output: &mut Vec<egui::Rect>) {
         match shape {
@@ -983,8 +1036,8 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
 
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
     for expected in [
-        "Review your saved progress",
-        "Your progress, preserved safely.",
+        // Redesign: the page is titled "Save Centre" (page kit header).
+        "Save Centre",
         "No saves found yet",
         "game saves, memory cards and savestates",
         "Inspection never changes them",
@@ -1022,21 +1075,31 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
     ]));
     app.router.current = Route::Section(Section::Saves);
 
-    let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
+    let strings = text(&saves_frame(&context, &mut app, [1280.0, 2400.0]));
     for expected in [
         "Game save",
         "Savestate",
         "Memory card",
-        "Game identity",
-        "SLUS-20312",
+        // Redesign: the verified serial and "Game identity" line live under
+        // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
         "Open Emulator Setup",
-        // The disabled Restore buttons are explained, not left to imply a feature.
-        "Restore is not available on this page",
+        // Owner 2026-12-06: no Restore here, and the page says why and where.
+        super::saves_states::RESTORE_FROM_GAME,
     ] {
         assert!(
             strings.iter().any(|value| value.contains(expected)),
             "missing {expected}"
+        );
+    }
+    // The old wording told players Restore did not exist even where it does.
+    for misleading in [
+        "Restore is not available on this page",
+        "restoring is not offered here",
+    ] {
+        assert!(
+            !strings.iter().any(|value| value.contains(misleading)),
+            "still shows {misleading}"
         );
     }
 }
@@ -1128,11 +1191,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     app.router.current = Route::Section(Section::Saves);
 
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Review your saved progress")
-    );
+    assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
     assert!(strings.iter().any(|value| value.contains("Savestate")));
     assert!(
@@ -1347,6 +1406,7 @@ fn gui_v2_frontend_projection_preview_runs_on_the_background_worker() {
                 state: Box::new(crate::playing_library_page::PlayingLibraryPageState::default()),
                 generation: 12,
                 kind: super::PlayingLibraryJobKind::PreviewRomm,
+                cancel: Default::default(),
             },
         )
         .unwrap();
@@ -1458,6 +1518,157 @@ fn gui_v2_duplicate_playing_library_submit_is_refused() {
     app.playing_library_generation = 1;
     app.start_playing_library_job(super::PlayingLibraryJobKind::Preview);
     assert_eq!(app.playing_library_job.as_ref().unwrap().id, 99);
+}
+
+// Owner (2026-12-04, release blocker): the export Undo preview runs as one
+// cancellable background job. Asking again while it runs starts no second
+// reader; after a Cancel, a new request waits until the old one has ended.
+#[test]
+fn gui_v2_undo_preview_is_one_cancellable_job_and_repeats_never_pile_up() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoReviewState, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app
+        .playing_library_job
+        .as_ref()
+        .expect("a background job")
+        .id;
+    assert_eq!(
+        app.playing_library_job.as_ref().unwrap().kind,
+        super::PlayingLibraryJobKind::PrepareUndoPreview
+    );
+    assert!(
+        app.playing_library.undo_preview_preparing(),
+        "nothing read on the GUI thread"
+    );
+    assert!(matches!(
+        app.activity.jobs.get(&job).unwrap().cancel_policy,
+        super::activity::CancelPolicy::SafeNow
+    ));
+    // Asked again (or Recheck) while it runs: the same job answers.
+    for _ in 0..5 {
+        app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(
+            UndoTarget::Linked,
+        ));
+        assert_eq!(app.playing_library_job.as_ref().unwrap().id, job);
+        assert!(app.playing_library.undo_preview_preparing());
+    }
+    // Cancel: the job is told to stop and the preview closes.
+    app.handle_playing_library_action(PlayingLibraryPageAction::CancelUndo);
+    assert!(
+        app.job_cancel_flag(job)
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    assert!(
+        app.playing_library
+            .undo_review(UndoTarget::Linked)
+            .is_none()
+    );
+    // Asked again before the stopped job has ended: refused with a reason,
+    // no second reader.
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    assert_eq!(app.playing_library_job.as_ref().unwrap().id, job);
+    match app.playing_library.undo_review(UndoTarget::Linked) {
+        Some(UndoReviewState::Ready { text: Err(why), .. }) => {
+            assert_eq!(why, crate::playing_library_page::UNDO_PREVIEW_BUSY)
+        }
+        _ => panic!("refused while the earlier job is still running"),
+    }
+    // The stopped job ends: its result is not shown.
+    let mut finished = app.playing_library.clone();
+    finished.cancel_undo();
+    let generation = app.playing_library_job.as_ref().unwrap().generation;
+    app.finish_playing_library_job(
+        job,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(finished),
+        generation,
+    );
+    assert!(app.playing_library_job.is_none());
+    // Now a new request starts a fresh job, whose result is shown.
+    app.playing_library.cancel_undo();
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let second = app.playing_library_job.as_ref().expect("a fresh job");
+    let (second_id, generation) = (second.id, second.generation);
+    assert_ne!(second_id, job);
+    let mut finished = app.playing_library.clone();
+    finished.prepare_undo_preview(
+        &archivefs_core::launch::es_de_publish::DirectReader,
+        &std::sync::atomic::AtomicBool::new(false),
+    );
+    app.finish_playing_library_job(
+        second_id,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(finished),
+        generation,
+    );
+    assert!(matches!(
+        app.playing_library.undo_review(UndoTarget::Linked),
+        Some(UndoReviewState::Ready { .. })
+    ));
+}
+
+// History asks for another export's preview while the page's own is still
+// being prepared: it is told why it must wait, never left waiting silently.
+#[test]
+fn gui_v2_undo_preview_for_another_export_waits_with_a_reason() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoReviewState, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app.playing_library_job.as_ref().unwrap().id;
+    let other = super::history_view::tests::tx(
+        "history-row",
+        archivefs_core::dat::rename_apply::model::TransactionState::Applied,
+        vec![],
+    );
+    app.request_undo_preview(UndoTarget::Linked, Some(other));
+    assert_eq!(
+        app.playing_library_job.as_ref().unwrap().id,
+        job,
+        "no second reader"
+    );
+    match app.playing_library.undo_review_for("history-row") {
+        Some(UndoReviewState::Ready { text: Err(why), .. }) => {
+            assert_eq!(why, crate::playing_library_page::UNDO_PREVIEW_BUSY)
+        }
+        _ => panic!("History's row is told why it waits"),
+    }
+}
+
+// Cancel on the activity card stops the job; the preview it leaves behind
+// is closed rather than left "preparing" for ever.
+#[test]
+fn gui_v2_undo_preview_stopped_from_activity_closes_the_preview() {
+    use crate::playing_library_page::{PlayingLibraryPageAction, UndoTarget};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.handle_playing_library_action(PlayingLibraryPageAction::RequestUndo(UndoTarget::Linked));
+    let job = app.playing_library_job.as_ref().unwrap();
+    let (id, generation) = (job.id, job.generation);
+    // Stopped part-way: the worker's copy is still "preparing".
+    let unfinished = app.playing_library.clone();
+    app.finish_playing_library_job(
+        id,
+        super::PlayingLibraryJobKind::PrepareUndoPreview,
+        Box::new(unfinished),
+        generation,
+    );
+    assert!(!app.playing_library.undo_preview_preparing());
+    assert!(
+        app.playing_library
+            .undo_review(UndoTarget::Linked)
+            .is_none()
+    );
+    assert!(
+        app.activity
+            .jobs
+            .get(&id)
+            .unwrap()
+            .summary
+            .contains("stopped")
+    );
 }
 
 #[test]
@@ -1792,6 +2003,11 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
                 },
                 |context| app.show(context),
             );
+        }
+        if title == "Rename verified games" {
+            // Renaming has its own page now, not a view of Organise & Export.
+            assert_eq!(app.router.current, Route::RenameGames, "{title}");
+            continue;
         }
         assert_eq!(
             app.router.current,
@@ -2299,7 +2515,7 @@ fn gui_v2_history_projects_cheat_apply_and_truthful_undo_state() {
             crate::activity_history::ActivityOutcome::Completed,
             "Installed one reviewed cheat with a recoverable shared transaction.",
         ));
-    app.native_workflows = Some(workflows);
+    app.native_workflows = Some(Box::new(workflows));
     app.router.current = Route::Section(Section::History);
 
     let strings = scrolled_text(&context, &mut app, [1280.0, 820.0]);
@@ -2715,6 +2931,7 @@ fn gui_v2_settings_explain_beginner_terms_without_removing_advanced_access() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
 
     // Size controls and About lead Settings; guidance remains reachable by scrolling.
     for label in [
@@ -2779,11 +2996,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("Choose a platform"))
-    );
+    assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not
     // claim the arcade verification data is ready; it says what to set up.
     assert!(
@@ -2795,7 +3008,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("MAME Arcade verification data not set up yet"))
+            .any(|value| value.contains("Needs a MAME catalogue"))
     );
     assert!(
         !strings
@@ -3495,6 +3708,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             },
             welcome_dismissed: false,
             beginner_hints_enabled: true,
+            amiga_display: Default::default(),
             auto_identify: true,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
@@ -3502,6 +3716,8 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             simple_shell: false,
             classic_view: false,
             ui_scale: 1.0,
+            nav_pinned: Vec::new(),
+            nav_collapsed: Default::default(),
             collection_sort: Default::default(),
             one_per_game: Default::default(),
             cheat_tracking_dismissed: Default::default(),
@@ -4599,7 +4815,7 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     input_frame(&mut app, vec![key(egui::Key::End)]);
     let last = frame(&context, &mut app, [1024.0, 600.0]);
     assert_eq!(position(&last, "EmuWiz"), Some(sidebar));
-    let final_row = position(&last, "Check System 099").expect("last platform must be reachable");
+    let final_row = position(&last, "System 099").expect("last platform must be reachable");
     assert!(final_row.y < 580.0 && final_row.y > 100.0, "{final_row:?}");
     Arc::make_mut(&mut app.library)
         .platforms
@@ -4608,10 +4824,11 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1024.0, 600.0]);
     app.router.current = Route::Section(Section::Check);
     let restored = frame(&context, &mut app, [1024.0, 600.0]);
-    assert_eq!(position(&restored, "Check System 099"), Some(final_row));
+    assert_eq!(position(&restored, "System 099"), Some(final_row));
     input_frame(&mut app, vec![key(egui::Key::Home)]);
     let home = frame(&context, &mut app, [1024.0, 600.0]);
-    assert!(position(&home, "System 000").unwrap().y < 400.0);
+    // After Home the first system card is on screen (below the page heading).
+    assert!(position(&home, "System 000").unwrap().y < 580.0);
     input_frame(&mut app, vec![key(egui::Key::PageDown)]);
     let paged = frame(&context, &mut app, [1024.0, 600.0]);
     assert_ne!(
@@ -4649,12 +4866,10 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1280.0, 820.0]);
     input_frame(&mut app, vec![key(egui::Key::End)]);
     assert!(
-        position(
-            &frame(&context, &mut app, [1024.0, 600.0]),
-            "Check System 099"
-        )
-        .unwrap()
-        .y < 580.0
+        position(&frame(&context, &mut app, [1024.0, 600.0]), "System 099")
+            .unwrap()
+            .y
+            < 580.0
     );
 }
 
@@ -4762,7 +4977,12 @@ fn gui_v2_primary_action_is_visible_without_scrolling() {
         let actions = if section == Section::Setup {
             vec!["Setup & Doctor"]
         } else if section == Section::Check {
-            vec!["Choose a platform"]
+            // Identify Games lists systems as cards; with no library the page
+            // leads with its title and says to add a game folder first.
+            vec![
+                "Identify Games",
+                "Add a game folder first, then come back to identify your games.",
+            ]
         } else if section == Section::Problems {
             vec![
                 "Nothing needs attention right now.",
@@ -7043,6 +7263,7 @@ fn gui_v2_setup_portability_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Keep the actual Settings viewport; each export/preview control must be reachable.
     for expected in [
         "Move your setup to another device",
@@ -7059,6 +7280,7 @@ fn gui_v2_amiga_hdf_storage_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Rendering only reads the saved choice and free space; it writes nothing.
     for expected in [
         "Amiga hard-disk game copies",
@@ -7461,6 +7683,7 @@ fn multidisc_review_buckets_follow_the_engine_and_never_overclaim() {
             (8, "Delta (Disc 2 of 2)"),
             (9, "Solo Game"),
         ]),
+        &[],
         7,
     );
     let by = |t: &str| {
@@ -7509,6 +7732,7 @@ fn multidisc_swap_order_lists_discs_in_order() {
     use super::media_sets::analyse_rows;
     let review = analyse_rows(
         &multidisc_rows(&[(1, "Alpha (Disc 2)"), (2, "Alpha (Disc 1)")]),
+        &[],
         1,
     );
     let swap = &review.sets[0].swap;
@@ -7537,9 +7761,9 @@ fn multidisc_page_renders_navigates_and_discards_stale_results() {
     app.library = Arc::new(Library::new(rows.iter().map(|r| r.2.clone()).collect()));
     let key = Arc::as_ptr(&app.library) as usize;
     // A result computed for some other library is dropped, never shown.
-    app.media_sets_done(analyse_rows(&rows, key.wrapping_add(8)));
+    app.media_sets_done(analyse_rows(&rows, &[], key.wrapping_add(8)));
     assert!(app.multi.review.is_none());
-    app.media_sets_done(analyse_rows(&rows, key));
+    app.media_sets_done(analyse_rows(&rows, &[], key));
     for size in [[1280.0, 800.0], [700.0, 520.0]] {
         let strings = text(&frame(&context, &mut app, size));
         assert!(
@@ -7568,6 +7792,58 @@ fn multidisc_page_renders_navigates_and_discards_stale_results() {
     assert_eq!(app.router.current, Route::Section(Section::Games));
 }
 
+/// GAME ID (#774): with three discs chosen, the "Add a disc" list kept
+/// shrinking to about one row. It keeps at least six rows now.
+#[test]
+fn the_add_a_disc_list_keeps_six_rows_with_three_discs_chosen() {
+    use super::media_sets::{ConfirmDraft, PICKER_MIN_ROWS};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let titles: Vec<(i64, String)> = (1..=20)
+        .map(|i| (i, format!("Pick {i:02} (Disc 1)")))
+        .collect();
+    let borrowed: Vec<(i64, &str)> = titles.iter().map(|(i, t)| (*i, t.as_str())).collect();
+    let rows = multidisc_rows(&borrowed);
+    app.library = Arc::new(Library::new(rows.iter().map(|r| r.2.clone()).collect()));
+    let chosen: Vec<std::path::PathBuf> = rows.iter().take(3).map(|r| r.0.clone()).collect();
+    app.multi.draft = Some(ConfirmDraft::of_paths(&app.library, &chosen));
+    let mut row = 0.0;
+    let output = context.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                // Tall enough that the whole panel is on screen: the list's
+                // own height is measured (before the fix: at most 220px).
+                egui::vec2(900.0, 2400.0),
+            )),
+            ..Default::default()
+        },
+        |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                app.confirm_draft_panel(ui);
+            });
+        },
+    );
+    // The list's viewport is the clip of the titles only it shows (the
+    // three chosen discs are also listed above it, unclipped).
+    let picker_only: Vec<String> = (4..=20).map(|i| format!("Pick {i:02} (Disc 1)")).collect();
+    let viewport = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if picker_only.iter().any(|t| t == text.galley.text()) => {
+                Some(clipped.clip_rect.height())
+            }
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    assert!(
+        viewport >= (PICKER_MIN_ROWS - 0.5) * row,
+        "list shows {viewport}px, a row is {row}px"
+    );
+}
+
 const SCHEMA_ERROR: &str = "database error: library database schema version 21 is not the required current version 24; refusing to migrate or repair it during a read-only operation";
 
 fn failed_load_app(context: &egui::Context, error: &str) -> App {
@@ -7590,18 +7866,21 @@ fn has(strings: &[String], needle: &str) -> bool {
 fn library_load_failure_is_classified_from_the_schema_error() {
     use super::library_failure::{LibraryLoadFailure, LibraryLoadFailureKind};
     assert_eq!(
-        LibraryLoadFailure::from_error(SCHEMA_ERROR).kind,
+        LibraryLoadFailure::from_parts(SCHEMA_ERROR, false).kind,
         LibraryLoadFailureKind::UpgradeRequired {
             found: 21,
             required: 24
         }
     );
     assert!(matches!(
-        LibraryLoadFailure::from_error("schema version 30 is not the required current version 24")
-            .kind,
+        LibraryLoadFailure::from_parts(
+            "schema version 30 is not the required current version 24",
+            false
+        )
+        .kind,
         LibraryLoadFailureKind::NewerThanThisBuild { .. }
     ));
-    let other = LibraryLoadFailure::from_error("disk I/O error");
+    let other = LibraryLoadFailure::from_parts("disk I/O error", false);
     assert_eq!(other.kind, LibraryLoadFailureKind::Other);
     assert_eq!(other.technical, "disk I/O error");
 }
@@ -9277,6 +9556,34 @@ fn the_system_chooser_keeps_confirm_and_cancel_on_screen_at_the_supported_window
                     .iter()
                     .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
                 "{label} is off-screen at {width}x{height}: {bounds:?}"
+            );
+        }
+    }
+}
+
+/// Once a system is picked the confirmation text is added below the list. It
+/// used to push "Confirm system" off a 900 px window (found in the 1cdfc4a4
+/// Organise acceptance check).
+#[test]
+fn the_system_chooser_keeps_confirm_on_screen_after_a_system_is_picked() {
+    for (width, height) in [(1000.0_f32, 700.0_f32), (1290.0, 850.0), (1600.0, 900.0)] {
+        let context = egui::Context::default();
+        let mut app = review_app(&context, vec![(1, "Mystery", "Unknown system")]);
+        app.review.choosing = Some(super::identity_review_page::SystemChoice {
+            query: "game".into(),
+            selected: Some("GameCube"),
+        });
+        app.router.current = Route::ReviewIdentity(1);
+        frame(&context, &mut app, [width, height]);
+        let output = frame(&context, &mut app, [width, height]);
+        for label in ["Confirm system", "Cancel"] {
+            let bounds = text_bounds(&output, label);
+            assert!(
+                bounds
+                    .iter()
+                    .any(|rect| rect.max.y <= height && rect.min.y >= 0.0),
+                "{label} is off-screen at {width}x{height} with a system picked: {bounds:?}; drawn: {:?}",
+                all_text_tops(&output)
             );
         }
     }
@@ -11940,8 +12247,9 @@ mod duckstation_profile_resolution {
         app: &'a mut App,
         context: &egui::Context,
     ) -> &'a mut native_workflows::NativeWorkflows {
-        app.native_workflows
-            .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()))
+        app.native_workflows.get_or_insert_with(|| {
+            Box::new(native_workflows::NativeWorkflows::new(context.clone()))
+        })
     }
 
     fn readiness(app: &mut App) -> &mut crate::emulator_readiness_state::EmulatorReadinessState {
@@ -12088,8 +12396,9 @@ mod ppsspp_profile_resolution {
         app: &'a mut App,
         context: &egui::Context,
     ) -> &'a mut native_workflows::NativeWorkflows {
-        app.native_workflows
-            .get_or_insert_with(|| native_workflows::NativeWorkflows::new(context.clone()))
+        app.native_workflows.get_or_insert_with(|| {
+            Box::new(native_workflows::NativeWorkflows::new(context.clone()))
+        })
     }
 
     fn readiness(app: &mut App) -> &mut crate::emulator_readiness_state::EmulatorReadinessState {
@@ -12538,4 +12847,474 @@ fn restoring_a_games_first_cheats_shows_them_on_its_card() {
         card.cheat_names_for_test(),
         vec!["Infinite lives".to_string()]
     );
+}
+
+#[test]
+fn amiga_display_choices_are_saved_in_blues_settings_and_read_back_by_the_launch() {
+    use archivefs_core::launch::{AmigaBorders, AmigaDisplaySettings, AmigaScaling};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("gui-v2.json");
+    let display = AmigaDisplaySettings {
+        aspect_correction: Some(false),
+        scaling: Some(AmigaScaling::WholeMultiples),
+        borders: Some(AmigaBorders::Cropped),
+        fullscreen: Some(true),
+    };
+    let preferences = Preferences {
+        amiga_display: display,
+        ..Default::default()
+    };
+    assert_eq!(save_and_reload(&path, &preferences).amiga_display, display);
+    assert_eq!(
+        archivefs_core::launch::amiga_display::load_amiga_display_from(&path),
+        display
+    );
+    // No choice: nothing is written, so a first-start save is unchanged.
+    let untouched = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(untouched.get("amiga_display").is_none());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = Backend::disconnected();
+    app.restore_preferences(preferences);
+    assert_eq!(app.saved_preferences().amiga_display, display);
+}
+
+/// A restore that worked, followed by a card that could not be read again
+/// (here: the game file became unreadable), must show both: the restore
+/// result and the card's error. The error used to be cleared.
+#[cfg(unix)]
+#[test]
+fn restore_success_keeps_a_card_load_error_visible() {
+    use super::game_cheats::{GameCheats, STORE_ROOT};
+    use archivefs_core::cheat_finder::cheat_store::{
+        CheatStore, GameKey, KIND_FREEZE, SavedCheat, Stage,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("game.gb");
+    std::fs::write(&rom, vec![5u8; 16 * 1024]).unwrap();
+    let other = CheatStore::open(&dir.path().join("data-b/cheat-workshop")).unwrap();
+    other
+        .add(
+            &GameKey::of_file(&rom).unwrap(),
+            SavedCheat {
+                id: SavedCheat::new_id().unwrap(),
+                name: "Infinite time".into(),
+                description: String::new(),
+                stage: Stage::BehaviourVerified,
+                evidence: "seen here".into(),
+                profile: "game-boy-gambatte".into(),
+                region: "WRAM".into(),
+                address: 0xc0a1,
+                ty: "u8".into(),
+                value: 9,
+                kind: KIND_FREEZE.into(),
+                enabled: false,
+                core_sha256: "ab".repeat(32),
+                saved_at: 1,
+                carried: None,
+                also_verified: Vec::new(),
+                more: Vec::new(),
+            },
+        )
+        .unwrap();
+    let backup = dir.path().join("backup.json");
+    std::fs::write(&backup, other.export_collection().unwrap().0).unwrap();
+    STORE_ROOT.with(|root| *root.borrow_mut() = Some(dir.path().join("data-a/cheat-workshop")));
+    let mut card = GameCheats::default();
+    card.load_for_test(&rom);
+    assert_eq!(card.messages_for_test(), (None, None));
+    // The game file can no longer be read, so the card cannot name its cheats.
+    std::fs::set_permissions(&rom, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::File::open(&rom).is_err();
+    card.restore_for_test(&rom, &backup);
+    STORE_ROOT.with(|root| *root.borrow_mut() = None);
+    std::fs::set_permissions(&rom, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (error, note) = card.messages_for_test();
+    assert!(
+        note.is_some_and(|n| n.starts_with("Restored 1 cheat")),
+        "{note:?}"
+    );
+    if unreadable {
+        // (A root test runner can still read the file; nothing to show then.)
+        assert!(error.is_some(), "the card-load error must stay visible");
+        assert!(card.cheat_names_for_test().is_empty());
+    }
+}
+
+/// The storage page's RVZ card: preview, one confirm, a worker run with the
+/// (sandboxed) fake converter, the result with Undo, a refusal with its
+/// reason, and a missing converter explained instead of a dead button.
+#[test]
+fn gui_v2_storage_page_offers_a_confirmed_rvz_conversion_with_undo() {
+    use super::storage_recompress::{self as rvz, Offer, tests::Fixture};
+    use super::storage_review::StorageReview;
+    // Tall enough that the confirmation's buttons are never below the fold.
+    const SIZE: [f32; 2] = [1100.0, 1600.0];
+    let fx = Fixture::new();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(Library::new(vec![archive(1, "Game", Some("GameCube"))]));
+    let review_with = |tool| {
+        Arc::new(StorageReview {
+            total_logical: 64 * 1024,
+            recompress: Offer {
+                candidates: vec![fx.candidate()],
+                candidate_bytes: 64 * 1024,
+                skipped: 1,
+                tool: Some(tool),
+                looked: vec!["/fixture/bin/rom-converto-cli".into()],
+            },
+            ..Default::default()
+        })
+    };
+    let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
+    app.go(Route::Section(Section::Storage));
+    app.storage.for_library = Arc::as_ptr(&app.library) as usize;
+
+    // No converter: said plainly, with where EmuWiz looked, and no button.
+    app.storage.review = Some(review_with(Err("rom-converto-cli is not installed".into())));
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, rvz::TITLE));
+    assert!(has(&strings, "not known in advance"));
+    assert!(has(&strings, "EmuWiz looked here"));
+    assert!(has(&strings, "/fixture/bin/rom-converto-cli"));
+    assert!(has(&strings, "rom-converto-cli is not installed"));
+    assert!(!has(&strings, "Convert to RVZ"));
+
+    let Some(tool) = fx.tool() else { return };
+    app.storage.review = Some(review_with(Ok(tool)));
+    app.storage.recompress.locations = Some(fx.locations());
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "1 disc image(s)"));
+    assert!(has(&strings, "Game.iso"));
+    assert!(!has(&strings, "Convert and verify"));
+
+    // The row button only opens the confirmation; nothing starts yet.
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(has(&strings, "The original is kept."));
+    assert!(has(
+        &strings,
+        "recoverable folder after the copy is verified"
+    ));
+    assert!(has(&strings, "Convert and verify"), "{strings:?}");
+    assert!(app.storage.recompress.job.is_none());
+    assert!(
+        !app.storage
+            .recompress
+            .confirm
+            .as_ref()
+            .unwrap()
+            .move_original
+    );
+    assert_eq!(
+        std::fs::read_dir(fx.dir.path().join("games"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // "Not now" closes it without doing anything.
+    click_label(&context, &mut app, SIZE, "Not now");
+    assert!(app.storage.recompress.confirm.is_none() && app.storage.recompress.job.is_none());
+
+    // A refusal is shown with the core's reason.
+    let taken = fx.dir.path().join("games/Game.rvz");
+    std::fs::write(&taken, b"mine").unwrap();
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(
+        app.storage.recompress.confirm.is_some(),
+        "the row button did not open the confirmation: {strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Convert and verify");
+    assert!(app.storage.recompress.job.is_some());
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "already exists"));
+    assert!(has(&strings, "The original was not changed."));
+    assert_eq!(std::fs::read(&taken).unwrap(), b"mine");
+    std::fs::remove_file(&taken).unwrap();
+
+    // Confirmed run: verified result, honest about space, with Undo.
+    let strings = text(&click_label(&context, &mut app, SIZE, "Convert to RVZ…"));
+    assert!(
+        app.storage.recompress.confirm.is_some(),
+        "the row button did not open the confirmation: {strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Convert and verify");
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(app.storage.recompress.error.is_none(), "{strings:?}");
+    assert!(has(&strings, "restores to the identical original"));
+    assert!(has(&strings, "no space is freed yet"));
+    assert!(taken.is_file());
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+
+    click_label(&context, &mut app, SIZE, "Undo this conversion");
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.undo_job.is_none()
+    });
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "Undone."));
+    assert!(!taken.exists());
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+}
+
+/// After a restart the storage card remembers nothing: History, built only
+/// from the journals on disk, must show the conversion once and undo it.
+#[test]
+fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
+    use super::backend::{Payload, load_repair_history};
+    use super::history_view::{HistorySources, Source, UndoStatus, build_entries};
+    use super::storage_recompress::{self as rvz, tests::Fixture};
+    // Tall enough that the entry and its preview are never below the fold.
+    const SIZE: [f32; 2] = [1280.0, 4000.0];
+    let fx = Fixture::new();
+    let Some(tool) = fx.tool() else { return };
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let done = rvz::run(&fx.request(tool, true), &never, &mut |_| {}).unwrap();
+    let id = done.receipt.transaction_id.clone();
+    let rvz_path = fx.dir.path().join("games/Game.rvz");
+    assert!(!fx.iso.exists() && rvz_path.is_file());
+
+    let from_disk = || {
+        let Payload::RepairHistory {
+            duplicates,
+            playing_libraries,
+            organisations,
+            ..
+        } = load_repair_history(&fx.locations().journal_dir, &[])
+        else {
+            panic!("history payload");
+        };
+        assert!(duplicates.is_empty() && playing_libraries.is_empty());
+        organisations
+    };
+    let entries_of = |organisation: &[_]| {
+        build_entries(
+            &HistorySources {
+                quarantine: &[],
+                playing_library: &[],
+                organisation,
+                mame: &[],
+                evidence: &[],
+            },
+            None,
+        )
+    };
+    let journals = from_disk();
+    assert_eq!(journals.len(), 2, "the RVZ's journal and the original's");
+    let entries = entries_of(&journals);
+    assert_eq!(entries.len(), 1, "one conversion, one entry");
+    assert_eq!(entries[0].transaction_id, id);
+    assert_eq!(entries[0].source, Source::Recompression);
+    assert_eq!(
+        entries[0].summary,
+        "Converted Game.iso to RVZ; the original is in the recoverable folder"
+    );
+    assert_eq!(entries[0].undo, UndoStatus::Available);
+    // The original's journal alone is shown but never separately undoable.
+    let alone: Vec<_> = journals
+        .iter()
+        .filter(|journal| journal.transaction_id != id)
+        .cloned()
+        .collect();
+    let orphan = entries_of(&alone);
+    assert_eq!(orphan.len(), 1);
+    assert_eq!(orphan[0].source, Source::Recompression);
+    assert!(orphan[0].summary.contains("part of an RVZ conversion"));
+    assert!(matches!(orphan[0].undo, UndoStatus::Unavailable(_)));
+
+    // A new session: nothing in memory but what was read from disk.
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.canonical_organisation_history = journals;
+    app.storage.recompress.locations = Some(fx.locations());
+    app.go(Route::Section(Section::History));
+    let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
+    frame(&context, &mut app, SIZE);
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(has(&strings, "Converted Game.iso to RVZ"), "{strings:?}");
+    assert!(!has(&strings, "Open Organisation"), "{strings:?}");
+    let strings = text(&click_label(&context, &mut app, SIZE, "Preview undo"));
+    assert!(
+        has(&strings, "Only then remove the RVZ copy"),
+        "{strings:?}"
+    );
+    click_label(&context, &mut app, SIZE, "Undo");
+    assert_eq!(app.history_view.confirm_undo.as_deref(), Some(id.as_str()));
+    let strings = text(&frame(&context, &mut app, SIZE));
+    assert!(
+        has(&strings, "Only then is the RVZ copy removed"),
+        "{strings:?}"
+    );
+    assert!(
+        rvz_path.is_file() && !fx.iso.exists(),
+        "nothing before the confirmation"
+    );
+    click_label(&context, &mut app, SIZE, "Undo this conversion");
+    assert!(app.storage.recompress.undo_job.is_some());
+    pump_until(&context, &mut app, SIZE, |app| {
+        app.storage.recompress.undo_job.is_none()
+    });
+    assert_eq!(app.storage.recompress.error, None);
+    assert_eq!(std::fs::read(&fx.iso).unwrap(), fx.bytes);
+    assert!(!rvz_path.exists());
+
+    let after = entries_of(&from_disk());
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].summary, "Converted Game.iso to RVZ");
+    assert_eq!(after[0].undo, UndoStatus::AlreadyUndone);
+}
+
+/// The real page at 1280x720: Blue (the production default) adds the
+/// breadcrumb, the page heading and the Mr Wiz strip above the Museum grid,
+/// about 100 px more than the classic view the other Museum tests draw. The
+/// classic fixture passed at b767193a while the application still had
+/// Details and Play below the grid's edge (#753 acceptance at 3e641d7c,
+/// mesen-1/steps/07). A long title is used, as real catalogue titles are.
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720_in_blue() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.library = Arc::new(Library::new(vec![
+        archive(
+            41,
+            "Ninja JaJaMaru - The Legend of the Golden Castle (USA, Europe) (Switch)",
+            Some("SNES"),
+        ),
+        archive(42, "thwaite", Some("SNES")),
+    ]));
+    app.filter.select_platform("SNES".into());
+    app.router.current = Route::Section(Section::Museum);
+    let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+    for _ in 0..3 {
+        output = frame(&context, &mut app, [1280.0, 720.0]);
+    }
+    // Drawn and not cut off: each button's text lies wholly inside the clip
+    // rectangle it was drawn with (the grid's visible area) and the window.
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    let mut visible: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
+    fn gather(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        output: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => output.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+                clip,
+            )),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| gather(s, clip, output)),
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        gather(&clipped.shape, clipped.clip_rect, &mut visible);
+    }
+    for wanted in ["Details", "Play"] {
+        let drawn: Vec<_> = visible
+            .iter()
+            .filter(|(text, _, _)| text == wanted)
+            .collect();
+        assert_eq!(drawn.len(), 2, "{wanted} on both cards: {drawn:?}");
+        for (_, rect, clip) in drawn {
+            assert!(
+                clip.intersect(screen).contains_rect(*rect),
+                "{wanted} at {rect:?} is cut off by {clip:?}"
+            );
+        }
+    }
+}
+
+/// "Set up emulator" for a game whose native emulator has no program yet
+/// opens Emulator Setup at that emulator's card. The request is one-shot;
+/// in the application the page stayed at its top (#753 acceptance at
+/// 3e641d7c, atari800-1/steps/03 and caprice32-1/steps/16).
+#[test]
+fn emulator_setup_opens_at_the_requested_native_card_in_blue() {
+    for card in ["Atari800", "Caprice32"] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.simple.enabled = true;
+        // Draw another page first, as the Library is before the click.
+        app.router.current = Route::Section(Section::Museum);
+        frame(&context, &mut app, [1280.0, 720.0]);
+        let workflows = app.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        });
+        workflows.app.emulator_readiness.emulator_setup_focus =
+            Some(crate::EmulatorSetupFocus::Emulator(card.to_lowercase()));
+        app.go(Route::Section(Section::Emulators));
+        let mut output = frame(&context, &mut app, [1280.0, 720.0]);
+        for _ in 0..4 {
+            output = frame(&context, &mut app, [1280.0, 720.0]);
+        }
+        let names = text_bounds(&output, card);
+        assert!(
+            names
+                .iter()
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 660.0),
+            "{card}'s card is not in view: {names:?}"
+        );
+    }
+}
+
+/// At 1280x720 a Museum title's Details and Play buttons are on screen
+/// without scrolling (CI run 47481600700: "Details" was not drawn at all).
+#[test]
+fn museum_card_buttons_are_on_screen_at_1280x720() {
+    let mut seen = Vec::new();
+    for height in [720.0, 800.0, 900.0, 1000.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            41,
+            "Play From Museum",
+            Some("SNES"),
+        )]));
+        app.filter.select_platform("SNES".into());
+        app.router.current = Route::Section(Section::Museum);
+        let output = frame(&context, &mut app, [1280.0, height]);
+        for wanted in [
+            "Details",
+            "Play",
+            "Play From Museum",
+            "Open this platform in Games",
+        ] {
+            seen.push((height, wanted, text_bounds(&output, wanted)));
+        }
+    }
+    for wanted in ["Details", "Play"] {
+        let (_, _, bounds) = seen
+            .iter()
+            .find(|(height, text, _)| *height == 720.0 && *text == wanted)
+            .unwrap();
+        assert!(
+            bounds.iter().any(|rect| rect.max.y <= 720.0),
+            "{wanted} is not on screen at 1280x720: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
+    for size in [[1920.0, 1080.0], [1024.0, 768.0], [620.0, 480.0]] {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let context = egui::Context::default();
+            context.set_zoom_factor(scale);
+            let mut app = fixture(&context);
+            app.router.current = Route::Section(Section::CheatsMods);
+            frame(&context, &mut app, size);
+            frame(&context, &mut app, size);
+        }
+    }
 }

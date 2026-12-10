@@ -66,6 +66,17 @@ impl VerifiedSystem {
         (file_stamp(path) == Some(self.stamp)).then_some(self.platform)
     }
 
+    /// The system `path` was verified as, when it is a file that is plainly
+    /// no longer the one that was matched: it can be read on storage that
+    /// keeps file details honestly, and they differ. `None` for an unchanged
+    /// file, a missing one, or storage that cannot say. For explaining a
+    /// refusal only; it never allows anything [`Self::current_for`] does not.
+    pub fn changed_since_verified(&self, path: &std::path::Path) -> Option<&'static str> {
+        file_stamp(path)
+            .is_some_and(|now| now != self.stamp)
+            .then_some(self.platform)
+    }
+
     /// For a game filed under `recorded`, matched by `saved` (a current row).
     /// Only a match strong enough to identify a system
     /// ([`crate::dat::identity::identifies_system`]), from a catalogue of

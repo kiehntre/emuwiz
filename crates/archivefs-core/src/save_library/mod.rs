@@ -345,6 +345,9 @@ pub enum EntryKind {
         card_format: CardFormat,
         /// `mcs` / `psu`, when this save can be exported on its own.
         export_format: Option<&'static str>,
+        /// Games cannot find it, and EmuWiz can repair its folder records
+        /// (`memory_card_manager::backup::repaired_backup`).
+        repairable: bool,
     },
     State {
         slot: states::Slot,
@@ -736,6 +739,7 @@ fn read_card(card: &FoundCard, library: &mut SaveLibrary) {
                 name: save.name.clone(),
                 card_format: report.format,
                 export_format: report.export_format,
+                repairable: save.repairable,
             },
             platform,
             emulator: emulator.clone(),
@@ -823,7 +827,17 @@ fn read_states(
                 size_bytes: meta.len(),
                 modified_unix: Some(meta.mtime()),
                 internal_modified: None,
-                notes: Vec::new(),
+                notes: info
+                    .made_by
+                    .map(|version| {
+                        format!(
+                            "Made by PCSX2 v{version}. PCSX2 may refuse to load a state made by \
+                             a different version; keep this file, and your memory-card saves are \
+                             not affected."
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
             }),
             Err(why) => library.problems.push(format!("{}: {why}", path.display())),
         }

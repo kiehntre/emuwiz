@@ -268,6 +268,17 @@ pub fn preflight_and_launch_mame_with_cheats(
     launch_id: &str,
     roots: &CheatRuntimeRoots,
 ) -> Result<MameCheatLaunch, MameCheatLaunchError> {
+    launch_with_cheats_styled(request, cheat, launch_id, roots, None)
+}
+
+/// `style_store` is a test seam: `None` uses EmuWiz's own saved picture styles.
+fn launch_with_cheats_styled(
+    request: &MameLaunchRequest,
+    cheat: Option<&MameCheatSelection>,
+    launch_id: &str,
+    roots: &CheatRuntimeRoots,
+    style_store: Option<&std::path::Path>,
+) -> Result<MameCheatLaunch, MameCheatLaunchError> {
     let Some(cheat) = cheat else {
         return preflight_and_launch_mame(request)
             .map(MameCheatLaunch::Plain)
@@ -276,9 +287,11 @@ pub fn preflight_and_launch_mame_with_cheats(
                 MameLaunchExecutionError::Spawn(s) => MameCheatLaunchError::Spawn(s),
             });
     };
-    let command = preflight_mame_launch(request).map_err(MameCheatLaunchError::Preflight)?;
+    let mut command = preflight_mame_launch(request).map_err(MameCheatLaunchError::Preflight)?;
     let plan = mame_runtime_plan(&command, cheat, launch_id, &roots.approved_root)
         .map_err(MameCheatLaunchError::Cheats)?;
+    // The same picture-style stage as a plain launch, so cheats never reset it.
+    super::mame_execution::add_picture_style_from(&mut command, request, style_store);
     let binding = LiveLaunchBinding {
         game_identity: command.set_name.clone(),
         adapter_id: MAME_ADAPTER_ID.into(),

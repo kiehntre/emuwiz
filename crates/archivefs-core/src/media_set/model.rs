@@ -196,6 +196,11 @@ pub struct MediaEvidence {
     pub requirements: Vec<MediumRequirement>,
     pub relationships: Vec<MediaRelationship>,
     pub notes: Vec<String>,
+    /// The file's content hash the catalogue matched exactly ("sha1:…"),
+    /// when this claim rests on one. Names a game's playlist (and so its
+    /// save) by content, never by path. Absent on older records.
+    #[serde(default)]
+    pub content_hash: Option<String>,
 }
 impl MediaEvidence {
     pub fn new(kind: EvidenceKind, source: impl Into<String>) -> Self {
@@ -215,6 +220,7 @@ impl MediaEvidence {
             requirements: Vec::new(),
             relationships: Vec::new(),
             notes: Vec::new(),
+            content_hash: None,
         }
     }
 }

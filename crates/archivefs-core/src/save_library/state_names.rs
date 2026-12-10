@@ -148,6 +148,17 @@ impl Associations {
     /// The game for `state`: the person's choice wins over the automatic
     /// match, and is used only while the state file is still there and the
     /// game is still in the library.
+    /// As [`Self::game_for`] for a state an inventory has just listed: the
+    /// file is known to be there, so nothing is read from the filesystem
+    /// (this is what a page asks while drawing).
+    pub fn game_for_listed(&self, state: &Path, games: &[Candidate]) -> FilenameMatch {
+        if let Some(id) = self.states.get(state)
+            && games.iter().any(|g| g.id == *id)
+        {
+            return FilenameMatch::Unique(*id);
+        }
+        match_state(state, games)
+    }
     pub fn game_for(&self, state: &Path, games: &[Candidate]) -> FilenameMatch {
         if let Some(id) = self.states.get(state)
             && games.iter().any(|g| g.id == *id)

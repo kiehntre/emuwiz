@@ -1524,7 +1524,8 @@ fn a_pasti_track_table_longer_than_the_budget_stops_at_the_bound() {
 #[test]
 fn an_unhandled_extension_is_refused_without_opening_the_file() {
     let fixture = Fixture::new("dispatch");
-    for name in ["game.bin", "game.iso", "RESOURCE.GEN", "game.msa"] {
+    // MSA now has its own structural adapter (`atari_msa`); IPF still has none.
+    for name in ["game.bin", "game.iso", "RESOURCE.GEN", "game.ipf"] {
         let path = fixture.write(&format!("library/{name}"), &st_720k());
         let evidence = fixture.inspect(&path);
         assert_eq!(evidence.format, None, "{name} has no adapter");
@@ -1982,8 +1983,9 @@ fn a_mega_drive_rom_is_still_confirmed_from_its_header() {
 /// scan coverage), 0023 (catalogue safety bindings), 0024 (source enablement), and 0025
 /// (discovery-import history for guarded Undo), 0026 (DAT inventory digest), and 0027
 /// (kept DAT evidence and re-check notes), 0028 (game collections), 0029
-/// (catalogue-set "listed in none" records) and 0030 (per-run skip-reason
-/// totals) are already accounted for as legitimate unrelated additions.
+/// (catalogue-set "listed in none" records), 0030 (per-run skip-reason
+/// totals) and 0031 (installed games as Library entries) are already
+/// accounted for as legitimate unrelated additions.
 #[test]
 fn the_database_schema_and_migrations_are_unchanged() {
     let versions = crate::database::migration_versions_for_tests();
@@ -1991,7 +1993,7 @@ fn the_database_schema_and_migrations_are_unchanged() {
         versions,
         vec![
             1_i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-            24, 25, 26, 27, 28, 29, 30
+            24, 25, 26, 27, 28, 29, 30, 31
         ],
         "migrations must remain contiguous and registered"
     );

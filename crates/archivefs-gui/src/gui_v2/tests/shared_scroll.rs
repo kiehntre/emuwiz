@@ -42,7 +42,7 @@ fn ready(context: &egui::Context, section: Section, simple: bool, scale: f32) ->
         generation: 9,
         view: Box::new(empty()),
     };
-    app.native_workflows = Some(native);
+    app.native_workflows = Some(Box::new(native));
     app
 }
 fn frame(
@@ -88,6 +88,35 @@ fn visible(
         .iter()
         .find_map(|s| visit(&s.shape, s.clip_rect.intersect(screen), needle))
 }
+/// Every fully visible occurrence of `needle`, with its clip rectangle.
+fn visible_all(
+    output: &egui::FullOutput,
+    _size: [f32; 2],
+    needle: &str,
+) -> Vec<(egui::Rect, egui::Rect)> {
+    fn visit(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        needle: &str,
+        out: &mut Vec<(egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == needle => {
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                if clip.contains_rect(rect) {
+                    out.push((rect, clip));
+                }
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| visit(s, clip, needle, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for shape in &output.shapes {
+        visit(&shape.shape, shape.clip_rect, needle, &mut out);
+    }
+    out
+}
 fn settled(context: &egui::Context, app: &mut App, size: [f32; 2]) -> egui::FullOutput {
     let mut output = frame(context, app, size, vec![]);
     for _ in 0..4 {
@@ -121,11 +150,8 @@ fn targets(section: Section) -> Vec<&'static str> {
             "No-Intro pack import",
             "Compare two DAT files (DAT Duel)",
         ],
-        Section::Check => vec![
-            "Choose a platform",
-            "Check Platform 00",
-            "Check Platform 11",
-        ],
+        // Identify Games lists one card per system (title, counts, Identify).
+        Section::Check => vec!["Identify", "Platform 00", "Platform 11"],
         _ => unreachable!(),
     }
 }
@@ -222,32 +248,40 @@ fn native_primary_actions_receive_visible_tab_and_reverse_tab_focus() {
                         Section::Emulators => "Check Emulators",
                         Section::Sources => "Add source",
                         Section::Dat => "Import DAT…",
-                        Section::Check => "Check Platform 11",
+                        // One Identify button per system card.
+                        Section::Check => "Identify",
                         _ => unreachable!(),
                     };
+                    // Check has twelve identical buttons: the keyboard must
+                    // reach every one of them, each fully in view.
+                    let wanted = if section == Section::Check { 12 } else { 1 };
+                    let mut focused_ok = std::collections::HashSet::new();
                     let mut reached = false;
-                    for step in 0..180 {
+                    for step in 0..400 {
                         let output = key(&context, &mut app, size, egui::Key::Tab, reverse);
-                        let Some(response) = context
-                            .memory(|m| m.focused())
-                            .and_then(|id| context.read_response(id))
-                        else {
+                        let Some(id) = context.memory(|m| m.focused()) else {
                             continue;
                         };
-                        if let Some((label, clip)) = visible(&output, size, target) {
+                        let Some(response) = context.read_response(id) else {
+                            continue;
+                        };
+                        for (label, clip) in visible_all(&output, size, target) {
                             if response.rect.contains_rect(label) {
                                 assert!(
                                     clip.expand(1.).contains_rect(response.rect),
                                     "focused button clipped: {section:?} {window:?} {scale} simple={simple} reverse={reverse}: {:?} {clip:?}",
                                     response.rect
                                 );
-                                eprintln!(
-                                    "KEYBOARD {section:?} {window:?} {scale} simple={simple} reverse={reverse}: {target} tabs={}",
-                                    step + 1
-                                );
-                                reached = true;
-                                break;
+                                focused_ok.insert(id);
                             }
+                        }
+                        if focused_ok.len() >= wanted {
+                            eprintln!(
+                                "KEYBOARD {section:?} {window:?} {scale} simple={simple} reverse={reverse}: {target} tabs={}",
+                                step + 1
+                            );
+                            reached = true;
+                            break;
                         }
                     }
                     assert!(
@@ -301,6 +335,27 @@ fn duckstation_card_remains_reachable_with_deferred_placement() {
     assert_card_reachable_with_deferred_placement("DuckStation: shared resolver selection");
 }
 
+/// Every text that is fully inside its clip rectangle (what a user can read).
+fn readable_texts(output: &egui::FullOutput) -> Vec<String> {
+    fn visit(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                if clip.contains_rect(rect) {
+                    out.push(t.galley.text().to_string());
+                }
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| visit(s, clip, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    for shape in &output.shapes {
+        visit(&shape.shape, shape.clip_rect, &mut out);
+    }
+    out
+}
+
 #[test]
 fn check_home_and_end_reveal_actual_viewport_content() {
     for simple in [false, true] {
@@ -308,11 +363,21 @@ fn check_home_and_end_reveal_actual_viewport_content() {
             let context = egui::Context::default();
             let mut app = ready(&context, Section::Check, simple, scale);
             let size = [window[0] / scale, window[1] / scale];
-            settled(&context, &mut app, size);
-            let end = key(&context, &mut app, size, egui::Key::End, false);
-            assert!(visible(&end, size, "Check Platform 11").is_some());
-            let home = key(&context, &mut app, size, egui::Key::Home, false);
-            assert!(visible(&home, size, "Check Platform 11").is_none());
+            let case = format!("simple={simple} window={window:?} scale={scale}");
+            let start = readable_texts(&settled(&context, &mut app, size));
+            // Both views show one card per system under the page header. A
+            // card can be taller than a 1.6x viewport, so its Identify button
+            // (not its title) is what End must bring into view.
+            key(&context, &mut app, size, egui::Key::End, false);
+            let end = readable_texts(&settled(&context, &mut app, size));
+            assert!(
+                end.iter().any(|text| text == "Identify"),
+                "End must reveal a system's Identify button: {case}"
+            );
+            assert_ne!(end, start, "End must scroll the page: {case}");
+            key(&context, &mut app, size, egui::Key::Home, false);
+            let home = readable_texts(&settled(&context, &mut app, size));
+            assert_eq!(home, start, "Home must return to the top: {case}");
         }
     }
 }

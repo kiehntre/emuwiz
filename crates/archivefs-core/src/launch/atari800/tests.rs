@@ -147,12 +147,11 @@ fn xfd_requests_scratch_and_never_receives_original_argv() {
         prepared.original_plan().sandbox_plan().declaration(),
         Atari800MediaFormat::Xfd.safety()
     );
+    // The disk handed over is the game's kept working copy (owner
+    // instruction 10, 2026-12-05), never the library file.
     assert_eq!(
-        command.arguments.last().unwrap(),
-        &prepared
-            .workspace_path()
-            .join("media/primary-00.xfd")
-            .into_os_string()
+        kept_disk(&f, &command.arguments).extension().unwrap(),
+        "xfd"
     );
     for source in prepared.original_plan().sandbox_plan().sources() {
         assert!(
@@ -161,6 +160,20 @@ fn xfd_requests_scratch_and_never_receives_original_argv() {
                 .contains(&source.original_path.clone().into_os_string())
         );
     }
+}
+
+/// The game's kept working disk: the last argument, inside the manager's
+/// store, under a name EmuWiz made (never the library file's own name).
+fn kept_disk(f: &Fixture, arguments: &[OsString]) -> PathBuf {
+    let disk = PathBuf::from(arguments.last().unwrap());
+    assert!(
+        disk.starts_with(f.manager.disk_copies().unwrap().root()),
+        "{}",
+        disk.display()
+    );
+    assert_eq!(disk.file_stem().unwrap(), "disk");
+    assert_ne!(disk, f.media.path);
+    disk
 }
 
 #[test]
@@ -180,7 +193,7 @@ fn exact_xl_argv_uses_only_private_config_and_rom_media_copies() {
         "-xlxe_rom".into(),
         root.join("media/secondary-01.rom").into_os_string(),
         "-nobasic".into(),
-        root.join("media/primary-00.atr").into_os_string(),
+        kept_disk(&f, &p.command_preview().arguments).into_os_string(),
     ];
     assert_eq!(p.command_preview().arguments, expected);
     assert_eq!(p.command_preview().executable, f.profile.executable);
@@ -313,7 +326,7 @@ test -f "$2" || exit 16
 printf config-write > "$2"
 for arg do
     case "$arg" in
-        */media/primary-00.atr|*/media/secondary-01.rom) printf disk-write > "$arg";;
+        */game-working/*|*/media/secondary-01.rom) printf disk-write > "$arg";;
     esac
 done
 printf new-save > "$XDG_STATE_HOME/session.state"
@@ -516,17 +529,133 @@ fn malformed_and_truncated_atr_fail_soft() {
     }
 }
 
+/// A synthetic ATR envelope: header words only, zero sector bytes.
+fn atr_with(paragraphs: u32, sector: u16, data: usize) -> Vec<u8> {
+    let mut bytes = vec![0; 16 + data];
+    bytes[..2].copy_from_slice(&[0x96, 0x02]);
+    bytes[2..4].copy_from_slice(&(paragraphs as u16).to_le_bytes());
+    bytes[4..6].copy_from_slice(&sector.to_le_bytes());
+    bytes[6..8].copy_from_slice(&((paragraphs >> 16) as u16).to_le_bytes());
+    bytes
+}
+
+/// #753 acceptance: catalogue-verified ATRs stored without their unused tail
+/// sectors were refused. Shapes copied from the two refused disks (header
+/// words and file size only): Boulder Dash declares 0x0ad0 paragraphs (346
+/// sectors) in 22160 bytes, Star Raiders 0x0440 (136 sectors) in 8720 bytes.
 #[test]
-fn source_and_parent_symlinks_refused() {
+fn short_catalogued_atrs_and_every_floppy_layout_plan() {
     let mut f = Fixture::new(Atari800MediaFormat::Atr);
-    let link = f.temp.path().join("link.atr");
-    symlink(&f.media.path, &link).unwrap();
-    f.media.path = link;
-    assert!(plan_atari800(&f.profile, &f.media).is_err());
-    let parent = f.temp.path().join("parent-link");
-    symlink(f.temp.path(), &parent).unwrap();
-    f.media.path = parent.join("Not an Atari 5200 title.dat");
-    assert!(plan_atari800(&f.profile, &f.media).is_err());
+    for (paragraphs, sector, data) in [
+        (0x0ad0, 128, 22144),        // Boulder Dash (USA): 173 of 346 sectors
+        (0x0440, 128, 8704),         // Star Raiders (USA): 68 of 136 sectors
+        (5760, 128, 92160),          // single density, complete
+        (8320, 128, 133120),         // enhanced density, complete
+        (11496, 256, 183936),        // double density, 3 x 128 boot sectors
+        (11520, 256, 184320),        // double density, every sector 256
+        (11496, 256, 3 * 128 + 256), // logical layout cut after sector 4
+        (11496, 256, 2 * 128),       // logical layout cut inside the boot sectors
+        (11520, 256, 512),           // physical layout cut after sector 2
+        (23040, 256, 368640),        // double-sided double density: 1440 sectors
+    ] {
+        f.set_bytes(&atr_with(paragraphs, sector, data));
+        assert!(
+            plan_atari800(&f.profile, &f.media).is_ok(),
+            "{paragraphs:#x} paragraphs, {sector}-byte sectors, {data} bytes"
+        );
+    }
+}
+
+#[test]
+fn atr_envelope_refuses_inconsistent_or_oversized_headers() {
+    let mut f = Fixture::new(Atari800MediaFormat::Atr);
+    let mut bad_magic = atr_with(5760, 128, 92160);
+    bad_magic[1] = 0x03;
+    for (bytes, why) in [
+        (bad_magic, "wrong magic"),
+        (atr_with(5760, 512, 92160), "sector size 512"),
+        (atr_with(5760, 0, 92160), "sector size 0"),
+        (
+            atr_with(0x0440, 128, 17408 + 128),
+            "more data than declared",
+        ),
+        (atr_with(0x0440, 128, 8700), "ends inside a sector"),
+        (
+            atr_with(5761, 128, 92160),
+            "declared size not whole sectors",
+        ),
+        (
+            atr_with(11496, 256, 3 * 128 + 128),
+            "logical layout ends inside a sector",
+        ),
+        (
+            atr_with(11520, 256, 384),
+            "physical layout ends inside a sector",
+        ),
+        (
+            atr_with(8, 256, 128),
+            "logical layout shorter than its boot sectors",
+        ),
+        (atr_with(0x0440, 128, 0), "header only"),
+        (atr_with(0, 128, 0), "declares nothing"),
+        (atr_with(23056, 256, 512), "declares more than 1440 sectors"),
+        (
+            atr_with(0x0001_0000, 128, 1024),
+            "hard-disk scale (high paragraph word)",
+        ),
+    ] {
+        f.set_bytes(&bytes);
+        assert!(
+            matches!(
+                plan_atari800(&f.profile, &f.media),
+                Err(Atari800Error::UnsupportedMedia(_))
+            ),
+            "{why}"
+        );
+        assert_eq!(f.transactions(), 0, "{why}");
+    }
+}
+
+/// Owner instruction 2026-12-05 (linked launch, instruction 7): a linked
+/// disk works like an ordinary one, bound to the real file; a link that
+/// cannot be used is still refused.
+#[test]
+fn source_and_parent_symlinks_are_planned_from_the_real_disk_and_unusable_links_refused() {
+    let mut f = Fixture::new(Atari800MediaFormat::Atr);
+    let real = f.media.path.canonicalize().unwrap();
+    let before = fs::read(&real).unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("link.atr");
+    symlink(&real, &link).unwrap();
+    let parent = links.path().join("parent-link");
+    symlink(real.parent().unwrap(), &parent).unwrap();
+    for path in [link, parent.join("Not an Atari 5200 title.dat")] {
+        f.media.path = path.clone();
+        let plan = plan_atari800(&f.profile, &f.media).unwrap();
+        assert!(
+            plan.sandbox.sources().any(|source| {
+                source.original_path == real && source.sha256 == f.media.verified_source_sha256
+            }),
+            "{}",
+            path.display()
+        );
+        assert!(
+            plan.sandbox
+                .sources()
+                .all(|source| source.original_path != path)
+        );
+    }
+    assert_eq!(fs::read(&real).unwrap(), before);
+    // A link that leads nowhere, and two that lead to each other.
+    let broken = links.path().join("broken.atr");
+    symlink(links.path().join("gone.atr"), &broken).unwrap();
+    let (loop_a, loop_b) = (links.path().join("a.atr"), links.path().join("b.atr"));
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    for unusable in [broken, loop_a] {
+        f.media.path = unusable;
+        assert!(plan_atari800(&f.profile, &f.media).is_err());
+    }
 }
 
 #[test]
@@ -577,8 +706,10 @@ fn selected_game_switch_does_not_spawn_stale_request() {
 fn scratch_tampering_fails_and_never_uses_source_as_fallback() {
     let f = Fixture::new(Atari800MediaFormat::Atr);
     let p = f.prepare();
+    // The disk that would be handed over is changed behind EmuWiz's back
+    // between the check and the start.
     fs::write(
-        p.workspace_path().join("media/primary-00.atr"),
+        kept_disk(&f, &p.command_preview().arguments),
         b"changed scratch",
     )
     .unwrap();
@@ -794,4 +925,108 @@ fn changed_removed_or_symlinked_firmware_refuses_before_spawn() {
         assert!(prepared.spawn(&f.profile, &f.media).is_err(), "{change}");
         assert!(!workspace.join("ran").exists(), "{change}");
     }
+}
+
+/// Owner instruction 2026-12-05 (instructions 4 and 8): a game on a linked
+/// disk must be able to save, and the linked original is never modified.
+#[test]
+fn a_linked_disk_is_played_from_its_kept_copy_and_the_save_is_there_next_time() {
+    let mut f = Fixture::new(Atari800MediaFormat::Atr);
+    let real = f.media.path.canonicalize().unwrap();
+    let before = std::fs::read(&real).unwrap();
+    let modified = std::fs::metadata(&real).unwrap().modified().unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let link = links.path().join("Game.atr");
+    symlink(&real, &link).unwrap();
+    f.media.path = link.clone();
+    let store = crate::launch::safe_launch_sandbox::KeptDisks::at(
+        links
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("data/game-working"),
+    );
+    // One start: the disk Atari800 is given.
+    let session = |f: &Fixture| {
+        let prepared = f
+            .plan()
+            .prepare_keeping_saves_in(&f.manager, &f.profile, &f.media, Some(&store))
+            .unwrap();
+        assert!(
+            !prepared
+                .command
+                .arguments
+                .iter()
+                .any(|argument| Path::new(argument) == real || Path::new(argument) == link),
+            "the original is never handed over"
+        );
+        prepared
+            .command
+            .arguments
+            .iter()
+            .map(PathBuf::from)
+            .find(|argument| argument.starts_with(store.root()))
+            .expect("the kept copy is the disk the emulator is given")
+    };
+    let disk = session(&f);
+    assert_eq!(std::fs::read(&disk).unwrap(), before);
+    // The game saves onto its disk; the emulator is closed.
+    let mut saved = before.clone();
+    *saved.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&disk, &saved).unwrap();
+    // Next start: the same disk, with the save.
+    assert_eq!(session(&f), disk);
+    assert_eq!(std::fs::read(&disk).unwrap(), saved);
+    // The original: same bytes, same time; the link is still a link.
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    assert_eq!(
+        std::fs::metadata(&real).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // The original is replaced: not started, and the saved disk is kept.
+    std::fs::remove_file(&real).unwrap();
+    let mut other = before.clone();
+    other.extend_from_slice(&before);
+    std::fs::write(&real, &other).unwrap();
+    assert_eq!(std::fs::read(&disk).unwrap(), saved);
+}
+
+/// Owner instruction 10 (2026-12-05): an ordinary library disk is played
+/// from its kept working copy too.
+#[test]
+fn an_ordinary_disk_is_played_from_its_kept_copy_and_the_original_is_not_handed_over() {
+    let f = Fixture::new(Atari800MediaFormat::Atr);
+    let before = std::fs::read(&f.media.path).unwrap();
+    let store = f.manager.disk_copies().unwrap();
+    assert!(store.root().starts_with(f.temp.path()));
+    let disk = |f: &Fixture| {
+        let prepared = f.prepare();
+        assert!(
+            !prepared
+                .command
+                .arguments
+                .iter()
+                .any(|argument| Path::new(argument) == f.media.path)
+        );
+        prepared
+            .command
+            .arguments
+            .iter()
+            .map(PathBuf::from)
+            .find(|argument| argument.starts_with(store.root()))
+            .expect("the kept copy is the disk Atari800 is given")
+    };
+    let kept = disk(&f);
+    let mut saved = before.clone();
+    *saved.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&kept, &saved).unwrap();
+    assert_eq!(disk(&f), kept);
+    assert_eq!(std::fs::read(&kept).unwrap(), saved);
+    assert_eq!(std::fs::read(&f.media.path).unwrap(), before);
 }

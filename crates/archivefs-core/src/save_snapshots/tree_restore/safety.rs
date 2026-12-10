@@ -85,6 +85,13 @@ pub trait QuiescenceProvider {
         let _ = lease;
         self.observe(binding)
     }
+    /// Observe for a restore that creates a save which does not exist yet
+    /// and publishes it without replacing anything. A provider that cannot
+    /// prove closure without the file says `Unknown` (the default).
+    fn observe_missing_target(&self, binding: &DirectorySaveBinding) -> EmulatorQuiescence {
+        let _ = binding;
+        EmulatorQuiescence::Unknown
+    }
 }
 
 /// Safe production default. Existing child tracking cannot prove external
@@ -787,6 +794,54 @@ pub fn undo_directory_restore(
     provider: &dyn QuiescenceProvider,
     now: u64,
 ) -> Result<TreeRestoreJournal, TreeRestoreError> {
+    undo_directory_restore_marking(path, provider, now, false)
+}
+
+/// The marker beside a restore journal that says its Undo has begun:
+/// `<journal>.undone`. The journal itself is never edited or deleted for it.
+#[must_use]
+pub fn undone_marker_path(journal: &Path) -> PathBuf {
+    let mut name = journal.as_os_str().to_owned();
+    name.push(".undone");
+    PathBuf::from(name)
+}
+
+/// Writes `<journal>.undone` durably: `create_new`, fsync, then fsync of the
+/// folder. A marker an earlier attempt of this same Undo left is accepted
+/// only when it is a regular file.
+fn write_undone_marker(journal: &Path, transaction_id: &str) -> io::Result<()> {
+    let marker = undone_marker_path(journal);
+    match File::options().write(true).create_new(true).open(&marker) {
+        Ok(mut file) => {
+            file.write_all(transaction_id.as_bytes())?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&marker)?.is_file() {
+                return Err(io::Error::other(format!(
+                    "{} is there but is not a regular file",
+                    marker.display()
+                )));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    let parent = marker
+        .parent()
+        .ok_or_else(|| io::Error::other("the restore journal has no folder"))?;
+    File::open(parent)?.sync_all()
+}
+
+/// [`undo_directory_restore`] that first records `<journal>.undone` (kept
+/// saved disks, VULCAN rule 2026-12-06). The marker is written after every
+/// refusal check and before the destination is touched; when it cannot be
+/// written the Undo is refused and nothing changes.
+pub fn undo_directory_restore_marking(
+    path: &Path,
+    provider: &dyn QuiescenceProvider,
+    now: u64,
+    mark: bool,
+) -> Result<TreeRestoreJournal, TreeRestoreError> {
     let j = journal_gate(path, provider)?;
     let gate = |phase| {
         if phase == Phase::BeforeUndo {
@@ -798,6 +853,13 @@ pub fn undo_directory_restore(
             }
             check_quiescence(provider.observe(&j.safety.as_ref().unwrap().binding))
                 .map_err(|e| io::Error::other(e.to_string()))?;
+            if mark {
+                write_undone_marker(&j.journal_path, &j.transaction_id).map_err(|e| {
+                    io::Error::other(format!(
+                        "the Undo could not be recorded, so it was not done: {e}"
+                    ))
+                })?;
+            }
         }
         Ok(())
     };

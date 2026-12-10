@@ -831,6 +831,10 @@ pub(crate) struct RecognitionView {
     /// The latest apply Undo can still reverse, from the saved receipts.
     pub(crate) undo: Option<archivefs_core::dat::sources::recognition::UndoableApply>,
     pub(crate) message: Option<Result<String, String>>,
+    /// Counts the finished "check every catalogue" runs. The panel opens the
+    /// safe-match preview once per new value, so a check leads straight to
+    /// what it found instead of leaving a second hidden step.
+    pub(crate) checks_finished: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1136,6 +1140,36 @@ fn source_requires_dat_identity_stale_mark(
 /// managed catalogue's audit results are persisted under (see
 /// [`archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id`]),
 /// never `ManagedDatSourceId`'s own `Display`.
+/// Marks the saved identity and set-audit results checked against
+/// `source_id` stale unless they were checked against `current_revision`:
+/// what a person's own Update does after a catalogue changes.
+fn mark_dat_source_stale(
+    database_path: &std::path::Path,
+    source_id: &str,
+    current_revision: Option<&str>,
+) -> archivefs_core::Result<()> {
+    let mut database = archivefs_core::Database::open_or_create(database_path)?;
+    database.mark_library_dat_identity_stale_for_source_revision(source_id, current_revision)?;
+    database.mark_dat_set_results_stale(source_id, current_revision)?;
+    Ok(())
+}
+
+/// After an update of managed source `source_id` (manual or automatic):
+/// when it installed a new revision, the results saved against the old one
+/// are marked stale, exactly as the DAT page does.
+pub(crate) fn mark_stale_after_managed_update(
+    database_path: &std::path::Path,
+    source_id: &ManagedDatSourceId,
+    result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
+) -> archivefs_core::Result<()> {
+    match managed_update_stale_mark_target(source_id, result) {
+        Some((dat_source_id, revision)) => {
+            mark_dat_source_stale(database_path, &dat_source_id, Some(&revision))
+        }
+        None => Ok(()),
+    }
+}
+
 fn managed_update_stale_mark_target(
     source_id: &ManagedDatSourceId,
     result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
@@ -2210,6 +2244,12 @@ pub(crate) enum DatSourcesPageAction {
     /// [`validate_dat_source`] path a single Validate uses. A no-op while a
     /// job is already running.
     ValidateAll,
+    /// One guided step for arcade verification: checks the catalogues not yet
+    /// checked (or changed since), assigns the Arcade system to a valid MAME
+    /// arcade catalogue that has none (through the same journaled apply with
+    /// Undo), and saves the setup so the result is kept. Reads DAT files
+    /// only; the same bounded job, progress and Stop as `ValidateAll`.
+    SetUpArcadeVerification,
     Audit {
         id: String,
         scan_root: PathBuf,
@@ -2243,6 +2283,12 @@ pub(crate) enum DatSourcesPageAction {
     },
     RemoveManagedRedumpBios {
         system: RedumpBiosSystem,
+    },
+    /// The person switched automatic updates for one configured source on
+    /// (automatic) or off (manual: updated only when they press Update).
+    SetManagedUpdatePolicy {
+        source_id: ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
     },
     AddManagedRedumpGames {
         system: RedumpGameSystem,
@@ -3280,6 +3326,8 @@ pub(crate) struct DatSourcesPageState {
     saved_revision: Option<DatSourcesRevision>,
     /// Outcome of the last apply or undo.
     recognition_message: Option<Result<String, String>>,
+    recognition_checks_finished: u32,
+    arcade_setup_pending: bool,
     /// What the user has edited but not yet saved.
     draft: DatSourceRegistry,
     load_error: Option<String>,
@@ -3628,6 +3676,8 @@ impl DatSourcesPageState {
             saved,
             saved_revision,
             recognition_message: None,
+            recognition_checks_finished: 0,
+            arcade_setup_pending: false,
             draft,
             load_error,
             load_problems,
@@ -4083,6 +4133,7 @@ impl DatSourcesPageState {
             return changed;
         };
         let mut finished = false;
+        let mut arcade_setup_ready = false;
         // Read the clock once per drain pass. Every queued message was produced
         // between this pass and the last one, so they all share one elapsed
         // value; timestamping each message afresh would make a drained backlog
@@ -4221,6 +4272,22 @@ impl DatSourcesPageState {
                     if let Some(bulk) = job.bulk {
                         self.last_validate_all_summary = Some(bulk.summary());
                     }
+                    // Say what the check found, in the same place Apply is.
+                    let safe =
+                        archivefs_core::dat::sources::recognition::safe_matches(&self.draft).len();
+                    self.recognition_message = Some(Ok(if safe == 0 {
+                        "Checked your catalogues. No system can be set automatically.".to_string()
+                    } else {
+                        format!(
+                            "Checked your catalogues. {safe} can be set automatically: review them below, then apply."
+                        )
+                    }));
+                    self.recognition_checks_finished += 1;
+                    if self.arcade_setup_pending {
+                        // `job` is released below; finish after the page
+                        // owns the checked drafts again.
+                        arcade_setup_ready = true;
+                    }
                     changed = true;
                     finished = true;
                 }
@@ -4337,6 +4404,9 @@ impl DatSourcesPageState {
         }
         if finished {
             self.job = None;
+            if arcade_setup_ready {
+                self.finish_arcade_setup();
+            }
         }
         changed
     }
@@ -4475,6 +4545,7 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::Validate { id } => self.start_validate(id),
             DatSourcesPageAction::ValidateAll => self.start_validate_all(),
+            DatSourcesPageAction::SetUpArcadeVerification => self.set_up_arcade_verification(),
             DatSourcesPageAction::LoadCoverage { id }
             | DatSourcesPageAction::RefreshCoverage { id } => self.load_coverage(&id),
             DatSourcesPageAction::LoadMoreCoverageMissing { id } => {
@@ -4505,6 +4576,9 @@ impl DatSourcesPageState {
             }
             DatSourcesPageAction::RemoveManagedRedumpBios { system } => {
                 self.remove_managed_redump_bios(system);
+            }
+            DatSourcesPageAction::SetManagedUpdatePolicy { source_id, policy } => {
+                self.set_managed_update_policy(&source_id, policy);
             }
             DatSourcesPageAction::AddManagedRedumpGames { system } => {
                 self.add_managed_redump_games(system);
@@ -5362,6 +5436,10 @@ impl DatSourcesPageState {
                     }
                 }
                 self.save();
+                // New catalogues are checked straight away so their systems
+                // are offered without a separate step. Reads DAT files only;
+                // Apply still waits for the person.
+                self.start_validate_matching(true);
             }
             Err(error) => self.no_intro_action_error = Some(error.to_string()),
         }
@@ -5478,7 +5556,7 @@ impl DatSourcesPageState {
         }
         let mut next = self.managed_sources.clone();
         if let Err(error) =
-            next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Manual)
+            next.add_mame_software_list(authoritative_name, ManagedDatUpdatePolicy::Automatic)
         {
             self.managed_action_error = Some(error.to_string());
             return;
@@ -5519,6 +5597,22 @@ impl DatSourcesPageState {
         }
     }
 
+    fn set_managed_update_policy(
+        &mut self,
+        source_id: &ManagedDatSourceId,
+        policy: ManagedDatUpdatePolicy,
+    ) {
+        if !self.can_change_managed_sources() {
+            return;
+        }
+        let mut next = self.managed_sources.clone();
+        match next.set_update_policy(source_id, policy) {
+            Ok(true) => self.save_managed_sources(next),
+            Ok(false) => {}
+            Err(error) => self.managed_action_error = Some(error.to_string()),
+        }
+    }
+
     fn save_managed_sources(&mut self, next: ManagedDatSources) {
         match save_managed_dat_sources_to(&self.managed_config_path, &next) {
             Ok(()) => self.managed_sources = next,
@@ -5545,7 +5639,7 @@ impl DatSourcesPageState {
             return;
         }
         let mut next = self.managed_sources.clone();
-        if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Manual) {
+        if let Err(error) = next.add_redump_bios(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
         }
@@ -5571,7 +5665,7 @@ impl DatSourcesPageState {
             return;
         }
         let mut next = self.managed_sources.clone();
-        if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Manual) {
+        if let Err(error) = next.add_redump_games(system, ManagedDatUpdatePolicy::Automatic) {
             self.managed_action_error = Some(error.to_string());
             return;
         }
@@ -6182,16 +6276,7 @@ impl DatSourcesPageState {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
-        let result =
-            archivefs_core::Database::open_or_create(database_path).and_then(|mut database| {
-                database.mark_library_dat_identity_stale_for_source_revision(
-                    source_id,
-                    current_revision,
-                )?;
-                database.mark_dat_set_results_stale(source_id, current_revision)?;
-                Ok(())
-            });
-        if let Err(error) = result {
+        if let Err(error) = mark_dat_source_stale(&database_path, source_id, current_revision) {
             self.managed_action_error = Some(format!(
                 "Managed DAT updated, but existing audit results could not be marked stale: {error}"
             ));
@@ -6562,6 +6647,7 @@ impl DatSourcesPageState {
             safe: safe_matches(&self.draft),
             undo: last_undoable_apply(&self.saved),
             message: self.recognition_message.clone(),
+            checks_finished: self.recognition_checks_finished,
         }
     }
 
@@ -6739,12 +6825,71 @@ impl DatSourcesPageState {
     /// of once. A no-op while any job is already running, exactly like
     /// [`Self::start_validate`].
     fn start_validate_all(&mut self) {
+        self.arcade_setup_pending = false;
+        self.start_validate_matching(false);
+    }
+
+    /// The one guided arcade step: see [`DatSourcesPageAction::SetUpArcadeVerification`].
+    fn set_up_arcade_verification(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.arcade_setup_pending = true;
+        self.start_validate_matching(true);
+        if self.job.is_none() {
+            // Everything was already checked: go straight to the assignment.
+            self.finish_arcade_setup();
+        }
+    }
+
+    /// After the check: gives a valid MAME arcade catalogue the Arcade system
+    /// (only that, through the journaled apply) and saves what the check
+    /// recorded, so "needs checking" does not come back.
+    fn finish_arcade_setup(&mut self) {
+        self.arcade_setup_pending = false;
+        let arcade: Vec<_> = archivefs_core::dat::sources::recognition::safe_matches(&self.draft)
+            .into_iter()
+            .filter(|item| item.platform == "Arcade")
+            .collect();
+        let message = if arcade.is_empty() {
+            Ok(String::new())
+        } else {
+            self.try_apply_recognised(arcade)
+        };
+        self.save();
+        self.recognition_message = Some(match (message, self.save_state.clone()) {
+            (Err(error), _) => Err(error),
+            (Ok(_), DatSaveState::Failed(error)) => Err(error),
+            (Ok(applied), _) => Ok(if applied.is_empty() {
+                "Arcade catalogues checked and saved.".to_string()
+            } else {
+                format!("{applied} Arcade catalogues checked and saved.")
+            }),
+        });
+        self.recognition_checks_finished += 1;
+    }
+
+    /// Checks every catalogue, or (`only_unchecked`) just those whose header
+    /// has not been recorded yet, such as catalogues just imported. Runs in
+    /// the same bounded background job, with progress and Stop.
+    fn start_validate_matching(&mut self, only_unchecked: bool) {
         if self.is_busy() {
             return;
         }
         self.action_error = None;
         self.last_validate_all_summary = None;
-        let entries: Vec<DatSourceEntry> = self.draft.sorted_all().into_iter().cloned().collect();
+        let entries: Vec<DatSourceEntry> = self
+            .draft
+            .sorted_all()
+            .into_iter()
+            .filter(|entry| {
+                !only_unchecked
+                    || (entry.kind == DatSourceKind::File
+                        && (entry.health.current_header().is_none()
+                            || entry.health.is_stale_for(&entry.path, entry.kind)))
+            })
+            .cloned()
+            .collect();
         let total = entries.len();
         if total == 0 {
             // Nothing to schedule: report the (empty) summary immediately
@@ -8260,8 +8405,9 @@ impl DatSourcesPageState {
                     if saved.platform != self.draft.get(&row.id).and_then(|e| e.platform.clone()) {
                         out.push(match &row.platform_display {
                             Some(platform) => format!(
-                                "'{}' will be treated as a {platform} catalogue.",
-                                row.display_name
+                                "'{}' will be treated as {a_platform} catalogue.",
+                                row.display_name,
+                                a_platform = archivefs_core::platform::with_article(platform)
                             ),
                             None => format!(
                                 "'{}' will no longer be tied to one platform.",
@@ -11396,6 +11542,29 @@ fn show_managed_dat_source_row(
             _ => {}
         }
 
+        if remote_acquisition
+            && ManagedDatUpdatePolicy::automatic_possible(row.provider)
+            && row.update_policy != ManagedDatUpdatePolicy::Disabled
+        {
+            let mut automatic = row.update_policy == ManagedDatUpdatePolicy::Automatic;
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut automatic, MANAGED_AUTOMATIC_TOGGLE),
+                )
+                .changed()
+                && action.is_none()
+            {
+                action = Some(DatSourcesPageAction::SetManagedUpdatePolicy {
+                    source_id: row.source_id.clone(),
+                    policy: if automatic {
+                        ManagedDatUpdatePolicy::Automatic
+                    } else {
+                        ManagedDatUpdatePolicy::Manual
+                    },
+                });
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if row.provider == ManagedDatProvider::Fbneo
@@ -11590,10 +11759,15 @@ fn managed_provider_short_label(provider: ManagedDatProvider) -> &'static str {
     }
 }
 
+/// The switch on each configured source EmuWiz can fetch. Check and Update
+/// stay available either way.
+const MANAGED_AUTOMATIC_TOGGLE: &str = "Update automatically (checked about once a week)";
+
 fn managed_update_policy_label(policy: ManagedDatUpdatePolicy) -> &'static str {
     match policy {
         ManagedDatUpdatePolicy::Disabled => "disabled",
         ManagedDatUpdatePolicy::Manual => "manual",
+        ManagedDatUpdatePolicy::Automatic => "automatic",
     }
 }
 

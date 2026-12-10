@@ -1,0 +1,199 @@
+//! Identify Games: one card per system, with its artwork, how many games it
+//! holds, how many are identified, how many need a decision, and the actions
+//! (Identify, Review). Reads the same identity tally every other page uses;
+//! nothing new is decided here and no game file is touched.
+
+use eframe::egui;
+
+use super::App;
+use super::identity_review_page::{CheckSummary, summarize_platform};
+use crate::ui::page_kit::{self, Chip};
+
+/// The per-system tally, kept until the library is read again.
+#[derive(Default)]
+pub(super) struct State {
+    cards: Option<(usize, Vec<Card>)>,
+}
+
+#[derive(Clone)]
+struct Card {
+    platform: String,
+    games: usize,
+    summary: CheckSummary,
+}
+
+impl Card {
+    /// Games that need a person: a choice to make, or no match found.
+    fn to_review(&self) -> usize {
+        self.summary.need_choice + self.summary.no_match
+    }
+}
+
+/// What a card's buttons asked for.
+enum Pressed {
+    Identify(String),
+    Review(String),
+}
+
+impl App {
+    fn identify_cards(&mut self) -> Vec<Card> {
+        let key = std::sync::Arc::as_ptr(&self.library) as usize;
+        if let Some((cached, cards)) = &self.identify_games.cards
+            && *cached == key
+        {
+            return cards.clone();
+        }
+        let cards: Vec<Card> = self
+            .library
+            .platforms
+            .iter()
+            .map(|(platform, games)| Card {
+                platform: platform.clone(),
+                games: *games,
+                summary: summarize_platform(&self.library, platform),
+            })
+            .collect();
+        self.identify_games.cards = Some((key, cards.clone()));
+        cards
+    }
+
+    /// The system cards, shown where the plain list of systems used to be.
+    pub(super) fn identify_system_cards(&mut self, ui: &mut egui::Ui) {
+        let cards = self.identify_cards();
+        if cards.is_empty() {
+            ui.label("Add a game folder first, then come back to identify your games.");
+            return;
+        }
+        // Arcade readiness is read from the saved DAT registry, the same way
+        // the platform Check page decides whether it can verify arcade sets.
+        let has_arcade = cards
+            .iter()
+            .any(|card| card.platform.eq_ignore_ascii_case("Arcade"));
+        let arcade_ready = has_arcade && {
+            let workflows = self.native_workflows.get_or_insert_with(|| {
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
+            });
+            let _ = workflows.app.ensure_dat_sources_page_loaded();
+            workflows.app.arcade_verification_data_ready()
+        };
+        let mut pressed = None;
+        let count = |n: usize| super::job_card::count(n as u64);
+        let imagery = &mut self.imagery;
+        page_kit::card_grid(ui, "identify-systems", 340.0, cards.len(), |ui, index| {
+            let card = &cards[index];
+            ui.horizontal(|ui| {
+                let side = 72.0;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+                imagery.paint_platform_asset(
+                    ui,
+                    rect,
+                    &crate::ui::platform_artwork::platform_asset_id(&card.platform, false),
+                    crate::ui::platform_artwork::platform_fallback_asset_id(&card.platform, false),
+                    egui::Color32::WHITE,
+                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(archivefs_core::platform::display_name_for(
+                            &card.platform,
+                        ))
+                        .size(page_kit::H3)
+                        .strong(),
+                    );
+                    ui.label(format!(
+                        "{} {}",
+                        count(card.games),
+                        if card.games == 1 { "game" } else { "games" }
+                    ));
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let identified = card.summary.verified + card.summary.matched;
+                if identified > 0 {
+                    page_kit::status_chip(
+                        ui,
+                        &format!("{} identified", count(identified)),
+                        Chip::Good,
+                    );
+                }
+                if card.to_review() > 0 {
+                    page_kit::status_chip(
+                        ui,
+                        &format!("{} to review", count(card.to_review())),
+                        Chip::Attention,
+                    );
+                }
+                if card.summary.not_checked > 0 {
+                    page_kit::status_chip(
+                        ui,
+                        &format!("{} not checked", count(card.summary.not_checked)),
+                        Chip::Neutral,
+                    );
+                }
+                if card.platform.eq_ignore_ascii_case("Arcade") && !arcade_ready {
+                    page_kit::status_chip(ui, "Needs a MAME catalogue", Chip::Attention)
+                        .on_hover_text(
+                            "Add and validate a MAME catalogue in DAT Catalogues first.",
+                        );
+                } else if card.summary.no_data > 0 {
+                    page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
+                }
+            });
+            ui.add_space(6.0);
+            let secondary = card.to_review() > 0;
+            let actions: &[&str] = if secondary {
+                &["Identify", "Review"]
+            } else {
+                &["Identify"]
+            };
+            ui.horizontal_wrapped(|ui| {
+                for (i, label) in actions.iter().enumerate() {
+                    let response = if i == 0 {
+                        page_kit::primary_button(ui, label)
+                    } else {
+                        page_kit::secondary_button(ui, label)
+                    };
+                    if response.clicked() {
+                        pressed = Some(if i == 0 {
+                            Pressed::Identify(card.platform.clone())
+                        } else {
+                            Pressed::Review(card.platform.clone())
+                        });
+                    }
+                }
+            });
+        });
+        match pressed {
+            // Both open the system's own page: its tally and its list of games
+            // that need a decision.
+            Some(Pressed::Identify(platform) | Pressed::Review(platform)) => {
+                self.check_platform(platform);
+            }
+            None => {}
+        }
+    }
+
+    /// The read-only promise, kept one click away rather than above the cards.
+    pub(super) fn identify_read_only_note(&mut self, ui: &mut egui::Ui) {
+        page_kit::advanced_section(ui, "identify-read-only", |ui| {
+            ui.label(
+                "Identifying only reads: your original game files are never renamed, moved or \
+                 deleted here, and identifying is optional; you do not need it to play. \
+                 Identified means an exact content fingerprint matched trusted catalogue data.",
+            );
+        });
+    }
+
+    /// The page's heading, matching its sidebar entry.
+    pub(super) fn identify_games_header(&mut self, ui: &mut egui::Ui) {
+        page_kit::page_header(
+            ui,
+            "Identify Games",
+            "Check your games against trusted catalogues, system by system.",
+            None,
+        );
+    }
+}

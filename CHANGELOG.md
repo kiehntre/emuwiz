@@ -15,6 +15,42 @@ guessing at intent, dates, or scope.
 
 Changes promoted to `main` since `v0.9.0`. Linux-only and pre-1.0.
 
+- PlayStation 3 games that RPCS3 already has installed appear in the main
+  Library, whoever installed them, and are started from their Game details;
+  EmuWiz never moves, renames, checks or deletes anything in RPCS3's folders,
+  and "Remove from EmuWiz" only stops showing the entry. **Library schema 31
+  (two new tables, additive). Older EmuWiz versions cannot open the library
+  after this update**: they refuse it and change nothing. Before the update
+  changes anything it makes and verifies a backup of the library as it was
+  (`library.sqlite3.schema-30-before-31.backup`, beside the library). Going
+  back to an older version means restoring that backup with the installer's
+  rollback; the updated library is kept aside, not deleted.
+
+- Play history: EmuWiz's record of the games it started (when, on which emulator, how long, how it ended) is now
+  yours to control. It stays on this computer, is on by default, and Settings has a switch to stop recording and a
+  "Clear play history" button that asks first and says how many entries go. It is kept to the newest 1,000 entries.
+  `emuwiz-cli play-history` lists it, and `clear --yes`, `off` and `on` do the same from the command line. Switching
+  it off or clearing it never weakens save protection: the last session of each emulator, and any game still
+  running, are kept for crash detection and recovery. While it is off or after clearing, the Save Continuity page
+  and `continuity sessions` show those sessions by emulator and outcome only, without the game, unless the game is
+  still running or its session needs attention.
+- A library made by a newer EmuWiz can be opened read-only by this and later versions when the newer version
+  records that older ones can still read it (its "minimum reader"); it is never migrated, downgraded or written, and
+  every change is refused with a plain message. Versions installed before this one cannot do this and still refuse.
+- Saturn disc patches can be applied from a game's Disc & ROM evidence: choose an IPS, BPS, UPS or PPF3 patch
+  for the data track of a complete CUE set, say which disc number it was made for, check the Preview and
+  confirm. EmuWiz copies the whole disc folder to a new `<folder>.patched` folder beside it and patches only
+  the copy; the original disc is never changed. A disc that shares its folder with other games, a track file
+  over 800 MiB, a set over 4 GiB or too little free space is refused with the reason. IPS and PPF patches
+  carry no checksum of their source, and the Preview says so. SSP packages are not supported.
+- A file inside a Dreamcast GDI can be replaced with a file of exactly the same length (Dreamcast panel),
+  again as a new folder beside the original with Preview and confirmation. DCP packages are still not applied.
+- Both list "Patched copies of this disc" with Undo, which moves a copy back out of the library and keeps it;
+  a copy that was changed afterwards is never moved.
+- POKE files (`.pok`) beside Amstrad CPC and Atari ST games are now read and listed under Classic trainers as
+  unverified, preview-only candidates. They were reported as invalid before. Nothing is applied for them.
+- Cheats card: after restoring a cheat backup, a problem reading the game's cheats is no longer hidden behind
+  the "Restored" message.
 - A loose disk game's private copy is never rebuilt by itself: a disk put beside the game after its copy
   was made is no longer taken in at launch (only the disk you start is). The game's Saves page lists such
   disks with why each is thought to be the game's: "verified" only when a DAT matches it and the game's disk

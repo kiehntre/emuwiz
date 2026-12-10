@@ -199,8 +199,9 @@ fn planned_openmsx_mx1_candidate_hands_core_machine_to_shared_launcher() {
     plan.platform_id = Some("MSX".into());
     plan.game_key = Some("verified-msx-fixture".into());
 
-    let request = standalone_launch_request(&plan, &candidate, None, None, None, None, None, None)
-        .expect("the planned MX1 candidate should produce the typed openMSX request");
+    let request =
+        standalone_launch_request_now(&plan, &candidate, None, None, None, None, None, None)
+            .expect("the planned MX1 candidate should produce the typed openMSX request");
     let StandaloneLaunchRequest::OpenMsx(request, roots) = request else {
         panic!("openMSX candidate did not enter the shared standalone lifecycle");
     };
@@ -261,7 +262,8 @@ fn openmsx_request_refuses_an_unsupported_cartridge_extension() {
     plan.platform_id = Some("MSX".into());
     plan.game_key = Some("fixture".into());
     assert!(
-        standalone_launch_request(&plan, &candidate, None, None, None, None, None, None).is_none()
+        standalone_launch_request_now(&plan, &candidate, None, None, None, None, None, None)
+            .is_none()
     );
 }
 
@@ -361,7 +363,7 @@ fn verified_pbp_candidate_reaches_the_existing_ppsspp_launch_request() {
         unreachable!();
     };
 
-    let request = standalone_launch_request(
+    let request = standalone_launch_request_now(
         &plan,
         &candidate,
         None,
@@ -410,8 +412,9 @@ fn planned_openmsx_msx2_cartridge_handoff_keeps_the_msx2_cbios_binding() {
     let mut plan = plan_with(vec![candidate.clone()]);
     plan.platform_id = Some("MSX2".into());
     plan.game_key = Some("verified-msx2-fixture".into());
-    let request = standalone_launch_request(&plan, &candidate, None, None, None, None, None, None)
-        .expect("the planned MX2 candidate should produce the typed openMSX request");
+    let request =
+        standalone_launch_request_now(&plan, &candidate, None, None, None, None, None, None)
+            .expect("the planned MX2 candidate should produce the typed openMSX request");
     let StandaloneLaunchRequest::OpenMsx(request, _) = request else {
         panic!("openMSX candidate did not enter the shared standalone lifecycle");
     };
@@ -643,6 +646,7 @@ pub(super) fn spawn_test_process(executable: &str, arguments: &[&str]) -> Launch
             platform_id: "PSX".to_string(),
             core_library: PathBuf::from("/does/not/matter/core.so"),
             content_path: PathBuf::from("/library/Game.bin"),
+            staged_from: None,
         },
     };
     // Executing a just-written fixture can race other test threads' forks
@@ -1474,6 +1478,110 @@ fn appimage_profile_candidate_needs_an_exact_executable_binding() {
     assert_eq!(
         request.expected_appimage_executable,
         Some(PathBuf::from("/Applications/RetroArch.AppImage"))
+    );
+}
+
+/// A genuine-Nestopia launch plan for each of a headered and a headerless
+/// copy of one NES game, in `dir`, and the RetroArch context that finds the
+/// genuine core.
+fn nestopia_fixture(dir: &Path) -> (RetroArchLaunchContext, LaunchPlan, LaunchPlan) {
+    use archivefs_core::emulator_environment::EncodedPath;
+    let core = dir.join("nestopia_libretro.so");
+    std::fs::write(&core, b"stub").unwrap();
+    let mut header = b"NES\x1a\x02\x01\x02\x08".to_vec();
+    header.resize(16, 0);
+    header.extend_from_slice(&[0xa5; 64]);
+    let headered = dir.join("Game (headered).nes");
+    std::fs::write(&headered, &header).unwrap();
+    let headerless = dir.join("Game (headerless).unh");
+    std::fs::write(&headerless, [0x78u8; 80]).unwrap();
+    let context = RetroArchLaunchContext {
+        appimage_executables: Vec::new(),
+        environment: {
+            let mut environment = multidisc::environment(&[]);
+            environment.profiles[0].cores[0].core_stem = "nestopia".to_string();
+            environment.profiles[0].cores[0].full_path = EncodedPath::from_path(&core);
+            environment
+        },
+        multidisc: None,
+        flatpak_save_grants: Default::default(),
+    };
+    let plan_for = |content: &Path| {
+        let mut candidate = ready_candidate();
+        candidate.target = LaunchTarget::RetroArchCore {
+            profile: ProfileRef {
+                profile_kind: ProfileKind::Native,
+                scope: ProfileScope::User,
+            },
+            core_stem: "nestopia".to_string(),
+            platform_id: "NES",
+        };
+        candidate.content = resolved_content(content.to_str().unwrap());
+        let mut plan = plan_with(vec![candidate]);
+        plan.platform_id = Some("NES".to_string());
+        plan.game_key = Some("NES-fixture".to_string());
+        plan
+    };
+    (context, plan_for(&headered), plan_for(&headerless))
+}
+
+/// The genuine Nestopia opens a game and closes it again without showing it
+/// when the NES dump has no cartridge header, yet the card read Ready to play
+/// (owner decision 2026-12-06). On a background thread (the only kind that
+/// opens a game file) the request is refused with the reason, Mesen is named,
+/// and a headered copy of the same game stays Ready.
+#[test]
+fn a_headerless_nes_dump_with_the_genuine_nestopia_is_not_ready_and_mesen_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, headered, headerless) = nestopia_fixture(dir.path());
+    allow_file_reads_on_this_thread();
+    assert!(
+        retroarch_launch_request_checked(&headered, &headered.candidates[0], Some(&context))
+            .is_ok(),
+        "a headered NES game is still Ready with the genuine Nestopia"
+    );
+    let refusal =
+        retroarch_launch_request_checked(&headerless, &headerless.candidates[0], Some(&context))
+            .expect_err("a headerless dump cannot start in the genuine Nestopia");
+    assert_eq!(refusal, RetroArchRequestRefusal::NesHeaderRequired);
+    assert!(!refusal.installation_problem());
+    let message = refusal.message();
+    assert!(message.contains("no cartridge header"), "{message}");
+    assert!(message.contains("Mesen"), "{message}");
+}
+
+/// The UI thread builds launch requests every frame and must never open a
+/// game file or archive (it may sit on a remote mount): there the answer is
+/// only what the background check found, and a game nobody has checked is
+/// not refused. The background answer then reaches the UI thread's builds.
+#[test]
+fn the_ui_thread_builds_the_nes_request_without_opening_the_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, _headered, headerless) = nestopia_fixture(dir.path());
+    let ask = |plan: &LaunchPlan, context: &RetroArchLaunchContext| {
+        retroarch_launch_request_checked(plan, &plan.candidates[0], Some(context))
+    };
+    // This (test) thread is not a worker: the headerless file is not opened,
+    // so nothing is known and nothing is refused.
+    assert!(ask(&headerless, &context).is_ok());
+    // A background worker opens it and refuses it...
+    let worker = {
+        let (plan, context) = (headerless.clone(), context.clone());
+        crate::gui_v2::backend::spawn_worker(move || ask(&plan, &context))
+    };
+    assert_eq!(
+        worker
+            .join()
+            .unwrap()
+            .expect_err("the worker reads the game"),
+        RetroArchRequestRefusal::NesHeaderRequired
+    );
+    // ...and from then on the UI thread sees that answer, still without
+    // opening anything: the file can be gone and the answer stands.
+    std::fs::remove_file(dir.path().join("Game (headerless).unh")).unwrap();
+    assert_eq!(
+        ask(&headerless, &context).expect_err("the worker's answer is read"),
+        RetroArchRequestRefusal::NesHeaderRequired
     );
 }
 
@@ -3692,10 +3800,19 @@ mod multidisc {
     }
 
     fn preview(plan: &LaunchPlan, context: &RetroArchLaunchContext) -> LaunchCommandSpec {
+        // A Flatpak launch needs to know where the core keeps its saves.
+        let LaunchTarget::RetroArchCore { core_stem, .. } = &plan.candidates[0].target else {
+            panic!("a RetroArch candidate");
+        };
+        let context = context.clone().with_flatpak_save_grants(
+            crate::emulator_setup::flatpak_save_grants::Snapshot::known(
+                [(core_stem.to_string(), Ok(Vec::new()))].into(),
+            ),
+        );
         launch_command_preview(
             plan,
             &plan.candidates[0],
-            Some(context),
+            Some(&context),
             None,
             None,
             None,
@@ -3986,6 +4103,71 @@ fn dolphin_profile_guidance_render_retains_unknown_version_and_disables_apply() 
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"[]");
     assert_eq!(report.plan.status,archivefs_core::launch::dolphin_profile_composition::DolphinProfileLaunchStatus::NeedsReview);
+}
+
+// --- PlayStation through RetroArch (owner 2026-12-05) -----------------------
+
+#[test]
+fn a_validated_psx_cue_bin_release_gets_a_retroarch_request() {
+    use archivefs_core::launch::LaunchContainerKind;
+    let mut candidate = ready_candidate();
+    candidate.content = resolved_content("/library/PlayStation/Game.cue");
+    candidate.content.container = Some(LaunchContainerKind::CueBin);
+    let plan = plan_with(vec![candidate.clone()]);
+    let request = retroarch_launch_request_unexplained(&plan, &candidate, None)
+        .unwrap_or_else(|refusal| panic!("{}", refusal.message()));
+    assert_eq!(
+        request.selected_content_path,
+        PathBuf::from("/library/PlayStation/Game.cue")
+    );
+    // Content that is not handed over as one file is still refused.
+    candidate.content.container = Some(LaunchContainerKind::Archive);
+    assert_eq!(
+        retroarch_launch_request_unexplained(&plan, &candidate, None).err(),
+        Some(RetroArchRequestRefusal::NotPlainFile)
+    );
+}
+
+#[test]
+fn a_refused_ready_retroarch_route_shows_its_own_reason_not_a_missing_duckstation() {
+    // The Flatpak RetroArch is ready for this game but cannot be shown a game
+    // lying in a broad location; DuckStation is not installed.
+    let retroarch = flatpak_candidate("/mnt/Game.bin");
+    let mut duckstation = ready_candidate();
+    duckstation.target = LaunchTarget::Standalone {
+        adapter_id: "duckstation",
+        profile_id: "missing".to_string(),
+        profile_path: None,
+    };
+    duckstation.readiness = LaunchReadiness::Blocked;
+    duckstation.preference = CandidatePreference::Undetermined;
+    duckstation.blockers.push(LaunchBlocker::new(
+        LaunchBlockerKind::NoInstallationCandidate,
+        "No DuckStation installation was found",
+    ));
+    let mut input = plan_input(plan_with(vec![retroarch, duckstation]));
+    let LaunchReadinessInput::Plan { retroarch, .. } = &mut input else {
+        unreachable!()
+    };
+    *retroarch = Some(retroarch_launch_context(&flatpak_environment()));
+    let GamerPlayAction::BlockedTyped(blocker) = gamer_play_action(&input) else {
+        panic!("Play must be withheld");
+    };
+    assert_eq!(blocker.emulator.as_deref(), Some("RetroArch"));
+    assert_eq!(blocker.kind, GamerBlockerKind::EmulatorSetupIncomplete);
+    assert!(
+        blocker
+            .detail
+            .starts_with("The Flatpak RetroArch can't start this game: ")
+            && blocker.detail.contains("broad host location"),
+        "{}",
+        blocker.detail
+    );
+    assert!(
+        !blocker.detail.contains("DuckStation"),
+        "{}",
+        blocker.detail
+    );
 }
 
 #[test]

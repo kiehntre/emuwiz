@@ -408,6 +408,63 @@ fn an_interrupted_upgrade_keeps_the_original_and_verified_backup_evidence() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Closing EmuWiz ends the process by itself after a few seconds, except
+/// while a section holds the exit. The upgrade holds it from before the
+/// backup until after the migration: asked at each boundary whether the
+/// process may be ended now, the exit timer is told no. So a close during an
+/// upgrade waits for it, and the library ends fully at the new schema with
+/// its verified backup and receipt, never in between. (What a real kill at
+/// these boundaries leaves is shown by
+/// `an_interrupted_upgrade_keeps_the_original_and_verified_backup_evidence`
+/// here and by `an_upgrade_interrupted_before_writing_changes_nothing_and_can_be_repeated`
+/// and `a_failure_inside_the_migration_rolls_back_whole_and_can_be_repeated`
+/// in `collections_upgrade_tests`.)
+#[test]
+fn a_closing_emuwiz_is_not_ended_anywhere_inside_an_upgrade() {
+    let root = temp_root("held-through-upgrade");
+    let db = root.join("library.sqlite3");
+    make_schema_seven(&db);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = std::rc::Rc::clone(&asked);
+    let _guard = HookGuard::install(move |stage, path| {
+        seen.borrow_mut().push((
+            stage.to_string(),
+            crate::exit_hold::held(),
+            // The exit timer's own question, when its time has come.
+            crate::exit_hold::end_now_unless_held(),
+            user_version(path),
+        ));
+        Ok(())
+    });
+    let report = upgrade(&db).unwrap();
+    assert_eq!(
+        *asked.borrow(),
+        [
+            ("after-lock".to_string(), true, false, 7),
+            ("after-backup".to_string(), true, false, 7),
+            ("after-migration".to_string(), true, false, 8),
+        ]
+    );
+    // Waited for, the upgrade ends whole: the new schema, every row, and a
+    // verified backup of the old one with its receipt.
+    assert_eq!(user_version(&db), 8);
+    let rows: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 3);
+    let found = inspect_upgrade_backups(&db).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].backup_path, report.backup_path);
+    assert!(matches!(
+        found[0].state,
+        UpgradeBackupState::Verified { .. }
+    ));
+    assert!(receipt_path_for(&found[0].backup_path).is_file());
+    assert_eq!(user_version(&found[0].backup_path), 7);
+    let _ = fs::remove_dir_all(root);
+}
+
 // ---- 5/6. rollback journal and WAL state --------------------------------------
 
 /// Builds `<dir>/library.sqlite3` plus a genuinely hot rollback journal: a
@@ -646,8 +703,8 @@ fn spectrum_schema25_to26_preserves_history_and_leaves_legacy_digest_unknown() {
     c.execute_batch("INSERT INTO discovery_import_operations VALUES('fixture','committed','old',NULL,x'7b7d'); INSERT INTO discovery_import_records VALUES('fixture',7,1,x'61',x'62',x'7b7d',0); INSERT INTO dat_expected_inventory_meta VALUES('fixture','old-version','tosec',0,0,'old','old');").unwrap();
     drop(c);
     let report = super::upgrade_library_database(&path).unwrap();
-    assert_eq!((report.from_version, report.to_version), (25, 30));
-    assert_eq!(report.applied_versions, vec![26, 27, 28, 29, 30]);
+    assert_eq!((report.from_version, report.to_version), (25, 31));
+    assert_eq!(report.applied_versions, vec![26, 27, 28, 29, 30, 31]);
     let c = Connection::open(&path).unwrap();
     assert_eq!(
         c.query_row(
@@ -692,7 +749,7 @@ fn spectrum_schema25_to26_preserves_history_and_leaves_legacy_digest_unknown() {
         &inspect_upgrade_backups(&path).unwrap()[0].state,
         UpgradeBackupState::Verified {
             from_version: 25,
-            to_version: 30,
+            to_version: 31,
             ..
         }
     ));
@@ -737,7 +794,7 @@ fn spectrum_schema26_bookkeeping_failure_rolls_back_column_and_keeps_backup() {
         &inspect_upgrade_backups(&path).unwrap()[0].state,
         UpgradeBackupState::Verified {
             from_version: 25,
-            to_version: 30,
+            to_version: 31,
             ..
         }
     ));

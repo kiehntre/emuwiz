@@ -52,12 +52,17 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
         "Backups ({})",
         state.kept.card_backups.len() + state.kept.backups.len()
     );
+    let waiting = format!(
+        "Cheat Finder saves ({})",
+        state.kept.recoveries.len() + state.kept.preserved_cards.len()
+    );
     if let Some(tab) = tab_row(
         ui,
         &[
             (Tab::Games, "By game"),
             (Tab::Cards, &cards),
             (Tab::Backups, &backups),
+            (Tab::Recovery, &waiting),
         ],
         state.tab,
     ) {
@@ -69,6 +74,10 @@ pub(in crate::gui_v2) fn show(ui: &mut egui::Ui, state: &mut State) -> Option<Re
         Tab::Cards => cards_tab(ui, state, idle),
         Tab::Backups => {
             backups_tab(ui, state, idle);
+            None
+        }
+        Tab::Recovery => {
+            recovery_tab(ui, state, idle);
             None
         }
     };
@@ -427,6 +436,8 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
     state.want_shots(ui.ctx(), &game);
     let mut request = None;
     let mut act = None;
+    let mut repair = None;
+    let mut answer = None;
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.heading(state.title(at));
@@ -475,7 +486,16 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
             ui.strong(format!("On memory cards ({})", saves.len()));
             for index in &saves {
                 ui.separator();
-                card_save(ui, state, *index, idle, &mut act, &mut request);
+                card_save(
+                    ui,
+                    state,
+                    *index,
+                    idle,
+                    &mut act,
+                    &mut request,
+                    &mut repair,
+                    &mut answer,
+                );
             }
         });
     }
@@ -504,6 +524,10 @@ fn detail(ui: &mut egui::Ui, state: &mut State, visible: &[usize], idle: bool) -
                 save_state(ui, state, *index, idle, &mut act);
             }
         });
+    }
+    answer_restore(state, ui.ctx(), answer);
+    if let Some((card, save)) = repair {
+        state.prepare_repair(ui.ctx(), card, save);
     }
     if let Some(act) = act {
         state.act(ui.ctx(), act);
@@ -693,6 +717,7 @@ fn check_button(ui: &mut egui::Ui, state: &State, id: i64, storage: Storage) -> 
         .clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn card_save(
     ui: &mut egui::Ui,
     state: &State,
@@ -700,12 +725,15 @@ fn card_save(
     idle: bool,
     act: &mut Option<Act>,
     request: &mut Option<Request>,
+    repair: &mut Option<(PathBuf, String)>,
+    answer: &mut Option<bool>,
 ) {
     let entry = &state.library.entries[index];
     let EntryKind::CardSave {
         name,
         card_format,
         export_format,
+        repairable,
     } = &entry.kind
     else {
         return;
@@ -767,7 +795,27 @@ fn card_save(
         if action_button(ui, "Open the card", ActionStyle::Quiet, idle).clicked() {
             *request = Some(Request::OpenCard(entry.source.clone()));
         }
+        if *repairable
+            && action_button(ui, "Repair this save…", ActionStyle::Primary, idle)
+                .on_hover_text(
+                    "Makes a repaired copy of the card, checks it and shows what will change. \
+                     Nothing is written to the card until you confirm.",
+                )
+                .clicked()
+        {
+            *repair = Some((entry.source.clone(), name.clone()));
+        }
     });
+    if let Some(preview) = &state.restoring
+        && preview.backup.source == entry.source
+        && preview
+            .backup
+            .repair
+            .as_ref()
+            .is_some_and(|repair| &repair.save_name == name)
+    {
+        *answer = restore_question(ui, preview, idle).or(*answer);
+    }
 }
 
 fn save_state(ui: &mut egui::Ui, state: &State, index: usize, idle: bool, act: &mut Option<Act>) {
@@ -907,28 +955,57 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
         ui.label("No backups yet.");
         return;
     }
-    ui.label(
-        "Every backup was read back and compared with the original when it was made. “Check” does \
-         that again. EmuWiz deletes none of them.",
-    );
+    let total: u64 = state.kept.card_backups.iter().map(|b| b.size_bytes).sum();
+    ui.label(format!(
+        "Memory-card backups take {} in all. Every backup was read back and compared with the \
+         original when it was made; “Check” does that again. EmuWiz keeps the newest automatic \
+         backups of each card under the save-backup setting (three by default) and never \
+         removes one you made, a recovery copy still waiting for your decision, or one an Undo \
+         still needs (these are marked Protected and do not count towards the three). You can \
+         delete any backup; for a protected one you are shown what would be lost first.",
+        format_size(Some(total))
+    ));
     let mut check_card = None;
     let mut restore_card = None;
     let mut restore_to = None;
     let mut answer = None;
     let mut check_save = None;
+    let mut delete = None;
+    let mut confirm = state.confirm_delete.clone();
     card(ui, |ui| {
         ui.set_width(ui.available_width());
         for backup in &state.kept.card_backups {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
-                    "{}  ·  {}  ·  {}  ·  {} save(s)  ·  {}",
+                    "{}  ·  {}  ·  {}  ·  {}  ·  {} save(s)  ·  {}",
                     file_name(&backup.source),
+                    backup.kind.label(),
                     when(i64::try_from(backup.created_unix_seconds).ok()),
                     backup.card_kind,
                     backup.save_names.len(),
                     format_size(Some(backup.size_bytes)),
                 ))
                 .on_hover_text(backup.backup_file.display().to_string());
+                let holds = state.kept.holds.get(&backup.backup_file);
+                match holds.and_then(|h| h.first()) {
+                    Some(hold) => {
+                        status_badge(ui, format!("Protected: {}", hold.words()), StatusTone::Info);
+                        if action_button(ui, "Delete anyway…", ActionStyle::Destructive, idle)
+                            .on_hover_text("Shows what would be lost first")
+                            .clicked()
+                        {
+                            confirm = Some(backup.backup_file.clone());
+                        }
+                    }
+                    None if holds.is_some()
+                        && action_button(ui, "Delete…", ActionStyle::Destructive, idle)
+                            .clicked() =>
+                    {
+                        confirm = Some(backup.backup_file.clone());
+                    }
+                    // Not looked at (a folder EmuWiz does not read): no Delete.
+                    None => {}
+                }
                 if action_button(ui, "Check", ActionStyle::Quiet, idle).clicked() {
                     check_card = Some(backup.clone());
                 }
@@ -949,6 +1026,46 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 && preview.backup.backup_file == backup.backup_file
             {
                 answer = restore_question(ui, preview, idle).or(answer);
+            }
+            if confirm.as_ref() == Some(&backup.backup_file) {
+                let held = state
+                    .kept
+                    .holds
+                    .get(&backup.backup_file)
+                    .cloned()
+                    .unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    if held.is_empty() {
+                        ui.label(format!(
+                            "Delete this backup for good? {} is freed. Your card is not changed.",
+                            format_size(Some(backup.size_bytes))
+                        ));
+                    } else {
+                        let mut lost: Vec<&str> = held.iter().map(|h| h.lost()).collect();
+                        lost.dedup();
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!(
+                                "This backup is protected. If you delete it: {}. {} is freed; \
+                                 your card is not changed. This cannot be undone.",
+                                lost.join("; "),
+                                format_size(Some(backup.size_bytes))
+                            ),
+                        );
+                    }
+                    let label = if held.is_empty() {
+                        "Delete"
+                    } else {
+                        "Delete and lose this"
+                    };
+                    if action_button(ui, label, ActionStyle::Destructive, idle).clicked() {
+                        delete = Some((backup.backup_file.clone(), held.clone()));
+                        confirm = None;
+                    }
+                    if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
+                        confirm = None;
+                    }
+                });
             }
             if let Some(text) = state.checks.get(&backup.record_file()) {
                 ui.label(egui::RichText::new(text).small());
@@ -977,6 +1094,17 @@ fn backups_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
             }
         }
     });
+    state.confirm_delete = confirm;
+    if let Some((file, held)) = delete {
+        state.act(
+            ui.ctx(),
+            if held.is_empty() {
+                Act::DeleteBackup(file)
+            } else {
+                Act::DeleteProtected(file, held)
+            },
+        );
+    }
     answer_restore(state, ui.ctx(), answer);
     if let Some(backup) = restore_card {
         state.preview_restore(ui.ctx(), &backup, None);
@@ -1003,7 +1131,15 @@ pub(super) fn answer_restore(state: &mut State, ctx: &egui::Context, answer: Opt
                 state.act(ctx, Act::Restore(preview));
             }
         }
-        Some(false) => state.restoring = None,
+        Some(false) => {
+            // Said no to a repair: its copy was made for nothing.
+            if let Some(preview) = state.restoring.take()
+                && preview.backup.repair.is_some()
+                && state.job.is_none()
+            {
+                state.act(ctx, Act::DropRepair(Box::new(preview.backup.clone())));
+            }
+        }
         _ => {}
     }
 }
@@ -1028,8 +1164,51 @@ pub(super) fn missing_folders(folders: &[PathBuf]) -> String {
     }
 }
 
+/// What a repair would do, and the choice; `None` until one is made.
+fn repair_question(
+    ui: &mut egui::Ui,
+    preview: &RestorePreview,
+    repair: &CardRepair,
+    idle: bool,
+) -> Option<bool> {
+    let mut answer = None;
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(format!(
+            "Repair the save {} so that games can find it again?",
+            repair.save_name
+        ));
+        ui.add(
+            egui::Label::new(egui::RichText::new(preview.card.display().to_string()).monospace())
+                .wrap(),
+        );
+        ui.label(format!(
+            "Only that save folder's own records change ({} page(s) of the card). Every save on \
+             the card, this one too, keeps exactly the files it has: this was checked in the \
+             repaired copy.",
+            repair.changed_pages
+        ));
+        ui.label(
+            "The card as it is now is backed up and verified first. Undo, under “Card changes”, \
+             puts it back while the card has not been used since. Close the emulators first.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if action_button(ui, "Back up and repair", ActionStyle::Primary, idle).clicked() {
+                answer = Some(true);
+            }
+            if action_button(ui, "Cancel", ActionStyle::Quiet, true).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
 /// What a restore would do, and the choice; `None` until one is made.
 fn restore_question(ui: &mut egui::Ui, preview: &RestorePreview, idle: bool) -> Option<bool> {
+    if let Some(repair) = &preview.backup.repair {
+        return repair_question(ui, preview, repair, idle);
+    }
     let names = |names: &[String]| {
         if names.is_empty() {
             "none".to_string()
@@ -1108,6 +1287,67 @@ fn restore_question(ui: &mut egui::Ui, preview: &RestorePreview, idle: bool) -> 
     answer
 }
 
+/// Saves Cheat Finder sessions with Keep Progress left waiting, until the
+/// player keeps or discards them. Read from disk each time the page looks.
+fn recovery_tab(ui: &mut egui::Ui, state: &mut State, idle: bool) {
+    let mut asked = None;
+    if state.kept.recoveries.is_empty() && state.kept.preserved_cards.is_empty() {
+        ui.label(
+            "No saves from a Cheat Finder session are waiting. When a PCSX2 session with Keep \
+             Progress leaves saves it could not match to its game, they appear here.",
+        );
+    }
+    let rows = state.kept.recoveries.clone();
+    for row in &rows {
+        let choice = state
+            .recovery_choices
+            .entry(row.listed.record.clone())
+            .or_default();
+        if let Some(action) = super::super::keep_progress_view::recovery_card(ui, row, choice, idle)
+        {
+            asked = Some(action);
+        }
+        ui.add_space(6.0);
+    }
+    for (folder, why) in &state.kept.preserved_cards {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong("A Cheat Finder session card was kept");
+            ui.colored_label(ui.visuals().warn_fg_color, why);
+            ui.label(
+                "Your own card was not changed. The session's card is in this folder, and \
+                 EmuWiz never deletes it by itself.",
+            );
+            ui.label(folder.display().to_string());
+            if action_button(ui, "Open Folder", ActionStyle::Quiet, true).clicked() {
+                let folder = folder.clone();
+                // xdg-open may wait: never on the interface thread.
+                std::thread::spawn(move || {
+                    let _ = crate::open_folder_in_file_manager(&folder);
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
+    let kept = state.kept.kept_saves.clone();
+    if !kept.is_empty() {
+        ui.strong("Saves Keep Progress kept");
+    }
+    for row in &kept {
+        let choice = state.undo_choices.entry(row.record.clone()).or_default();
+        if let Some(action) = super::super::keep_progress_view::kept_card(ui, row, choice, idle) {
+            asked = Some(action);
+        }
+        ui.add_space(6.0);
+    }
+    card_changes(ui, state, idle);
+    if let Some(action) = asked {
+        state.recovery_choices.clear();
+        state.undo_choices.clear();
+        state.act(ui.ctx(), Act::Recovery(action));
+    }
+}
+
 /// Every change made to a card here, with its Undo.
 fn card_changes(ui: &mut egui::Ui, state: &mut State, idle: bool) {
     let changes = &state.kept.changes;
@@ -1131,8 +1371,13 @@ fn card_changes(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 .map_or_else(|| file_name(&change.path), file_name);
             let status = if let Some(error) = &change.error {
                 format!("its record cannot be read: {error}")
+            } else if change.undo_available && state.kept.undo_ok.contains(&change.path) {
+                "restored from a backup; Undo available".into()
             } else if change.undo_available {
-                "restored from a backup".into()
+                "restored from a backup; Undo of the whole card is not available, because the \
+                 card has changed since (saves made after it). Saves Keep Progress merged can \
+                 still be undone one by one under “Cheat Finder saves”."
+                    .into()
             } else if change.needs_recovery || change.needs_attention {
                 change
                     .detail
@@ -1148,6 +1393,7 @@ fn card_changes(ui: &mut egui::Ui, state: &mut State, idle: bool) {
                 ui.label(format!("{name}  ·  {status}"))
                     .on_hover_text(change.path.display().to_string());
                 if change.undo_available
+                    && state.kept.undo_ok.contains(&change.path)
                     && action_button(ui, "Undo", ActionStyle::Undo, idle)
                         .on_hover_text("Puts the place back as it was before the restore")
                         .clicked()

@@ -106,3 +106,41 @@ fn selected_content_path_drift_and_symlinks_are_rejected() {
             .any(|b| b.kind == LaunchBlockerKind::FbneoContentUnavailable)
     );
 }
+
+#[test]
+fn a_library_link_to_the_set_launches_and_a_broken_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let executable = root.join("fbneo");
+    std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut request = request(executable);
+    let real = request.selected_content.clone();
+    std::fs::create_dir(root.join("library")).unwrap();
+    let link = root.join("library/sf2.zip");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let before = std::fs::read(&real).unwrap();
+    request.selected_content = link.clone();
+    request.set.resolution.archive_path = link.clone();
+    request.expected_content_identity = Some(
+        crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable"),
+    );
+    // FBNeo is given the driver name; the set it was checked as is the row.
+    let command = preflight_fbneo_launch(&request).unwrap();
+    assert_eq!(command.arguments, vec![std::ffi::OsString::from("sf2")]);
+    assert_eq!(command.selected_content, link);
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+    // The link leads nowhere: refused with the cause.
+    std::fs::remove_file(&real).unwrap();
+    let error = preflight_fbneo_launch(&request).unwrap_err();
+    assert!(
+        error.blockers.iter().any(|blocker| {
+            blocker.kind == LaunchBlockerKind::FbneoContentUnavailable
+                && blocker.detail.contains("not there")
+        }),
+        "{:?}",
+        error.blockers
+    );
+}

@@ -84,14 +84,42 @@ impl PlayingLibraryPageState {
         self.rediscover_retrodeck_operations();
     }
 
+    /// History's Undo of one RetroDECK export: select its combined receipt,
+    /// exactly as choosing it on this page does. `rollback_retrodeck` then
+    /// runs the operation's own restore.
+    pub(crate) fn select_retrodeck_receipt(&mut self, id: &str) {
+        self.destination = PlayingLibraryDestination::RetroDeck;
+        self.retrodeck_selected_id = Some(id.to_string());
+        self.retrodeck_error = None;
+        self.esde_undo_summary = None;
+    }
+
     pub(crate) fn rollback_retrodeck(&mut self) {
+        self.esde_undo_summary = None;
         let Some(id) = self.retrodeck_selected_id.clone() else {
             self.retrodeck_error =
                 Some("Recovery needs review: select the original combined RetroDECK receipt; legacy link-only evidence cannot authorize metadata rollback.".into());
             return;
         };
-        match operation::restore(&self.journal_dir, &id, &AtomicBool::new(false)) {
-            Ok(outcome) => self.accept_retrodeck_outcome(outcome),
+        // Checked again now; whatever the preview kept is kept too.
+        let also_keep = self.preview_keep_for(&id);
+        self.undo_review = None;
+        match operation::restore_with(
+            &self.journal_dir,
+            &id,
+            &AtomicBool::new(false),
+            super::game_file_reader(),
+            &also_keep,
+        ) {
+            Ok(outcome) => {
+                // Restored, or partly undone (Completed): its detail says
+                // what was removed and kept; it is a result, not an error.
+                let result = matches!(outcome.phase, Phase::Restored | Phase::Completed);
+                self.accept_retrodeck_outcome(outcome);
+                if result {
+                    self.esde_undo_summary = self.retrodeck_error.take();
+                }
+            }
             Err(error) => self.retrodeck_error = Some(format!("Recovery needs review: {error}")),
         }
         self.rediscover_retrodeck_operations();
@@ -141,6 +169,36 @@ pub(super) fn show_operations(
             );
         }
         match state.retrodeck_phase {
+            // A partial Undo: what was removed and what was kept, and why.
+            Some(Phase::Completed) if state.esde_undo_summary.is_some() => {
+                ui.colored_label(
+                    theme::success(ui),
+                    format!(
+                        "{} {} Undo is still available from this receipt; it checks again each time.",
+                        // Partial, or nothing removed yet: from the receipt.
+                        if state.retrodeck_applied.as_ref().is_some_and(|applied| {
+                            applied.entries.iter().any(|entry| {
+                                entry.state
+                                    == archivefs_core::dat::rename_apply::model::EntryState::RolledBack
+                            })
+                        }) {
+                            "RetroDECK library partly undone."
+                        } else {
+                            "RetroDECK library not undone yet: every link was kept."
+                        },
+                        state.esde_undo_summary.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
+            Some(Phase::Restored) if state.esde_undo_summary.is_some() => {
+                ui.colored_label(
+                    theme::success(ui),
+                    format!(
+                        "RetroDECK library rolled back; generated links removed. {}",
+                        state.esde_undo_summary.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
             Some(Phase::Completed) => {
                 ui.colored_label(theme::success(ui),"RetroDECK library created; links and game list committed. Undo is available from this receipt.");
             }
@@ -155,17 +213,31 @@ pub(super) fn show_operations(
         if let Some(error) = &state.retrodeck_error {
             ui.colored_label(theme::warning(ui), error);
         }
-        if state.retrodeck_phase.is_some_and(|p| p != Phase::Restored) {
-            let label = if state.retrodeck_phase == Some(Phase::Completed) {
-                "Roll back RetroDECK Library"
-            } else {
-                "Recover RetroDECK Library"
-            };
-            if widgets::action_button(ui, label, widgets::ActionStyle::Quiet, !state.async_busy)
-                .clicked()
-            {
-                *action = Some(PlayingLibraryPageAction::RollbackRetroDeck);
-            }
+        if state.retrodeck_phase == Some(Phase::Completed) && !state.async_busy {
+            // An Undo: preview of what will be removed and kept first.
+            super::show_undo_step(
+                ui,
+                state,
+                super::UndoTarget::RetroDeck,
+                "Roll back RetroDECK Library",
+                PlayingLibraryPageAction::RollbackRetroDeck,
+                action,
+            );
+        } else if state.retrodeck_phase.is_some_and(|p| p != Phase::Restored)
+            && widgets::action_button(
+                ui,
+                if state.retrodeck_phase == Some(Phase::Completed) {
+                    "Roll back RetroDECK Library"
+                } else {
+                    "Recover RetroDECK Library"
+                },
+                widgets::ActionStyle::Quiet,
+                !state.async_busy,
+            )
+            .clicked()
+        {
+            // Recovery of an interrupted operation, not an Undo.
+            *action = Some(PlayingLibraryPageAction::RollbackRetroDeck);
         }
     });
 }

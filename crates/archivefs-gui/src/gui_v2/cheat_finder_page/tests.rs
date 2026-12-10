@@ -1835,3 +1835,315 @@ fn the_retroarch_file_is_planned_first_and_written_only_from_a_writable_plan() {
     ));
     assert!(!page.cht.as_ref().unwrap().can_write);
 }
+
+// ------------------------------------------------- standalone emulator (PS2)
+
+fn ps2_page(readiness: archivefs_core::cheat_finder::pine::player::Readiness) -> FinderPage {
+    let profile = profiles::by_id(profiles::PCSX2_PROFILE_ID).unwrap();
+    let mut page = FinderPage::new(7, Availability::for_standalone(profile));
+    let install = |label: &str, flatpak: bool, config: &str| {
+        archivefs_core::cheat_finder::pine::player::PlayersInstall {
+            label: label.into(),
+            flatpak,
+            config: PathBuf::from(config),
+            cards: Ok(vec![(1, PathBuf::from(config).join("memcards/Mcd001.ps2"))]),
+        }
+    };
+    page.standalone = Some(Standalone::new(
+        PathBuf::from("/games/game.iso"),
+        readiness,
+        vec![
+            install("PCSX2 (native or AppImage)", false, "/home/p/.config/PCSX2"),
+            install(
+                "PCSX2 (Flatpak)",
+                true,
+                "/home/p/.var/app/net.pcsx2.PCSX2/config/PCSX2",
+            ),
+        ],
+    ));
+    page
+}
+
+#[test]
+fn a_ps2_session_starts_with_what_the_player_chose() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    use archivefs_core::cheat_finder::standalone::SaveChoice;
+    let mut page = ps2_page(Readiness::Ready {
+        build: "a".repeat(64),
+    });
+    assert!(matches!(page.availability, Availability::Search { .. }));
+    // Two installations: none is used until the player chooses one, and
+    // then exactly that one's settings folder is the session's.
+    assert_eq!(page.standalone.as_ref().unwrap().start().config, None);
+    assert_eq!(page.act(Action::ChooseInstall(9)), None);
+    assert_eq!(page.standalone.as_ref().unwrap().install, None);
+    assert_eq!(page.act(Action::ChooseInstall(1)), None);
+    assert_eq!(
+        page.standalone.as_ref().unwrap().start().config,
+        Some(PathBuf::from(
+            "/home/p/.var/app/net.pcsx2.PCSX2/config/PCSX2"
+        ))
+    );
+    // The default: copies of the player's cards, progress not kept.
+    let start = page.standalone.as_ref().unwrap().start();
+    assert_eq!(start.player.saves, SaveChoice::PlayersCopies);
+    assert!(!start.player.keep_progress && !start.check_version && !start.player.blind);
+
+    assert_eq!(page.act(Action::SetKeepProgress(true)), None);
+    let start = page.standalone.as_ref().unwrap().start();
+    assert!(start.player.keep_progress);
+
+    // A fresh game never keeps progress, whatever was ticked before.
+    assert_eq!(page.act(Action::SetFresh(true)), None);
+    let start = page.standalone.as_ref().unwrap().start();
+    assert_eq!(start.player.saves, SaveChoice::Fresh);
+    assert!(!start.player.keep_progress);
+
+    assert_eq!(page.act(Action::SetFresh(false)), None);
+    let profile = page.profile.unwrap();
+    assert_eq!(
+        page.act(Action::Start),
+        Some(Effect::Start {
+            profile,
+            mode: Mode::Find
+        })
+    );
+    assert!(
+        page.standalone
+            .as_ref()
+            .unwrap()
+            .start()
+            .player
+            .keep_progress
+    );
+}
+
+#[test]
+fn the_ps2_version_check_runs_fresh_keeps_nothing_and_closes_like_a_probe() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    use archivefs_core::cheat_finder::standalone::SaveChoice;
+    let mut page = ps2_page(Readiness::CheckRequired {
+        build: "b".repeat(64),
+    });
+    page.act(Action::SetKeepProgress(true));
+    let profile = page.profile.unwrap();
+    assert_eq!(
+        page.act(Action::CheckVersion),
+        Some(Effect::Start {
+            profile,
+            mode: Mode::Probe
+        })
+    );
+    let start = page.standalone.as_ref().unwrap().start();
+    assert!(start.check_version && !start.player.keep_progress);
+    assert_eq!(start.player.saves, SaveChoice::Fresh);
+    // The refusal for an unchecked build names the button, not a command.
+    assert!(start.how_to_check.contains(CHECK_VERSION));
+}
+
+#[test]
+fn the_look_at_pcsx2_runs_off_the_interface_thread_and_keeps_the_players_choices() {
+    use archivefs_core::cheat_finder::pine::player::Readiness;
+    let ready = ps2_page(Readiness::Ready {
+        build: "b".repeat(64),
+    });
+    let found = ready.standalone.clone().unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (woke, woken) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::current().id();
+    let answer = (found.readiness.clone(), found.installs.clone(), true);
+    let mut page = ps2_page(Readiness::NotInstalled("not looked yet".into()));
+    let mut looking = Standalone::look(
+        PathBuf::from("/games/game.iso"),
+        Some(found.installs[1].config.clone()),
+        move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            answer
+        },
+        move || woke.send(()).unwrap(),
+    );
+    looking.keep_progress = true;
+    page.standalone = Some(looking);
+    // Still looking: nothing answers yet and nothing can be started.
+    page.standalone.as_mut().unwrap().poll();
+    assert!(page.standalone.as_ref().unwrap().looking.is_some());
+    assert_eq!(page.act(Action::Start), None);
+    assert_eq!(page.act(Action::CheckVersion), None);
+    go.send(()).unwrap();
+    woken.recv().unwrap();
+    let standalone = page.standalone.as_mut().unwrap();
+    standalone.poll();
+    assert!(standalone.looking.is_none());
+    assert_eq!(standalone.readiness, found.readiness);
+    assert_eq!(standalone.install, Some(1), "the earlier choice stays");
+    assert!(standalone.system_wide);
+    assert!(standalone.keep_progress);
+    assert!(page.act(Action::Start).is_some());
+}
+
+// ------------------------------------------------ standalone emulator (Xbox)
+
+fn xbox_page(fresh_available: bool) -> FinderPage {
+    use super::xemu::{XemuInstall, XemuStandalone};
+    let profile = profiles::by_id(profiles::XEMU_PROFILE_ID).unwrap();
+    let mut page = FinderPage::new(7, Availability::for_standalone(profile));
+    let install = |label: &str, usable: bool, config: &str| XemuInstall {
+        label: label.into(),
+        config: PathBuf::from(config),
+        usable,
+        why_not: if usable {
+            String::new()
+        } else {
+            "no settings".into()
+        },
+    };
+    let mut xemu = XemuStandalone::new(
+        PathBuf::from("/games/halo.iso"),
+        vec![
+            install(
+                "xemu on this computer",
+                true,
+                "/home/p/.local/share/xemu/xemu/xemu.toml",
+            ),
+            install(
+                "xemu (Flatpak)",
+                true,
+                "/home/p/.var/app/app.xemu.xemu/data/xemu/xemu/xemu.toml",
+            ),
+            install("xemu (portable folder)", false, "/opt/xemu/xemu.toml"),
+        ],
+    );
+    xemu.fresh_available = fresh_available;
+    page.xemu = Some(xemu);
+    page
+}
+
+#[test]
+fn an_xbox_game_can_search_on_xemu_with_its_limits_noted() {
+    let page = xbox_page(true);
+    // The profile says "partly usable": the page offers the search and says so.
+    assert!(matches!(
+        page.availability,
+        Availability::Search {
+            limits: Some(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn an_xbox_session_starts_only_on_an_installation_the_player_chose() {
+    let mut page = xbox_page(true);
+    // Two usable installations: none is used until the player chooses one.
+    assert_eq!(page.xemu.as_ref().unwrap().start(false).config, None);
+    assert_eq!(page.act(Action::Start), None, "nothing starts unchosen");
+    assert_eq!(page.act(Action::PlayWithCheats), None);
+    // An installation that cannot be used is refused, an unknown one too.
+    assert_eq!(page.act(Action::ChooseInstall(2)), None);
+    assert_eq!(page.act(Action::ChooseInstall(9)), None);
+    assert_eq!(page.xemu.as_ref().unwrap().install, None);
+    // The chosen one's own settings file is the session's.
+    assert_eq!(page.act(Action::ChooseInstall(1)), None);
+    assert_eq!(
+        page.xemu.as_ref().unwrap().start(false).config,
+        Some(PathBuf::from(
+            "/home/p/.var/app/app.xemu.xemu/data/xemu/xemu/xemu.toml"
+        ))
+    );
+    assert!(matches!(
+        page.act(Action::Start),
+        Some(Effect::Start {
+            mode: Mode::Find,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn play_with_saved_cheats_starts_the_same_xbox_session() {
+    let mut page = xbox_page(true);
+    assert_eq!(page.act(Action::ChooseInstall(0)), None);
+    assert!(matches!(
+        page.act(Action::PlayWithCheats),
+        Some(Effect::Start {
+            mode: Mode::Find,
+            ..
+        })
+    ));
+    assert!(page.play, "the page plays with the saved cheats");
+}
+
+#[test]
+fn a_fresh_xbox_game_needs_the_blank_hard_disk() {
+    let mut page = xbox_page(false);
+    assert_eq!(page.act(Action::ChooseInstall(0)), None);
+    // Chosen, but EmuWiz has no blank disk: the start stays on the player's own.
+    assert_eq!(page.act(Action::SetFresh(true)), None);
+    assert!(!page.xemu.as_ref().unwrap().start(false).fresh);
+    let mut page = xbox_page(true);
+    assert_eq!(page.act(Action::ChooseInstall(0)), None);
+    assert_eq!(page.act(Action::SetFresh(true)), None);
+    assert!(page.xemu.as_ref().unwrap().start(false).fresh);
+    assert_eq!(page.act(Action::SetFresh(false)), None);
+    assert!(!page.xemu.as_ref().unwrap().start(false).fresh);
+}
+
+#[test]
+fn the_look_at_xemu_runs_off_the_interface_thread_and_keeps_the_players_choices() {
+    use super::xemu::XemuStandalone;
+    let found = xbox_page(true).xemu.unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (woke, woken) = std::sync::mpsc::channel::<()>();
+    let caller = std::thread::current().id();
+    let answer = (found.installs.clone(), true);
+    let mut page = xbox_page(false);
+    let mut looking = XemuStandalone::look(
+        PathBuf::from("/games/halo.iso"),
+        Some(found.installs[1].config.clone()),
+        move || {
+            assert_ne!(std::thread::current().id(), caller);
+            wait.recv().unwrap();
+            Ok(answer)
+        },
+        move || woke.send(()).unwrap(),
+    );
+    looking.fresh = true;
+    page.xemu = Some(looking);
+    // Still looking: nothing answers yet and nothing can be started.
+    page.xemu.as_mut().unwrap().poll();
+    assert!(page.xemu.as_ref().unwrap().looking.is_some());
+    assert_eq!(page.act(Action::Start), None);
+    assert_eq!(page.act(Action::PlayWithCheats), None);
+    go.send(()).unwrap();
+    woken.recv().unwrap();
+    let xemu = page.xemu.as_mut().unwrap();
+    xemu.poll();
+    assert!(xemu.looking.is_none());
+    assert_eq!(xemu.install, Some(1), "the earlier choice stays");
+    assert!(xemu.fresh, "a fresh game stays chosen");
+    assert!(page.act(Action::Start).is_some());
+}
+
+#[test]
+fn the_retroarch_game_focus_hint_is_not_shown_for_an_xbox_session() {
+    // Scroll Lock / Game Focus belong to RetroArch: xemu has neither.
+    let xbox = xbox_page(true);
+    let retroarch = FinderPage::new(7, Availability::NoProfile);
+    // What one frame draws: the hint is a line of text, so a page that shows
+    // it draws more than one that does not.
+    let drawn = |page: &FinderPage| {
+        let ctx = eframe::egui::Context::default();
+        let output = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                super::screens::focus_hint(ui, page);
+            });
+        });
+        output.shapes.len()
+    };
+    let (with_hint, without_hint) = (drawn(&retroarch), drawn(&xbox));
+    assert!(
+        with_hint > without_hint,
+        "a RetroArch session shows the hint, an xemu session does not ({with_hint} vs {without_hint})"
+    );
+}

@@ -497,8 +497,19 @@ pub(super) fn read(
                     }
                 }
                 11 if t.initialized && n == 80 => {
-                    let mut wire = Wire(&bytes);
-                    if wire.stamp()? != *config_stamp {
+                    let opened = Wire(&bytes).stamp()?;
+                    // RetroArch starts with exactly the settings proved at
+                    // launch. It may then rewrite that same file itself (a
+                    // first run fills it in as it starts) and read it again
+                    // as it closes: still the selected file, and what it
+                    // then says is judged against the launch settings when
+                    // the session ends. Another file in its place is not.
+                    let selected = if t.configured {
+                        opened.object(config_stamp)
+                    } else {
+                        opened == *config_stamp
+                    };
+                    if !selected {
                         return Err(
                             "Opened native configuration differs from selected scope".into()
                         );
@@ -538,14 +549,12 @@ pub(super) fn read(
                         };
                         return Err(why.into());
                     }
-                    // A save no origin of this game names is noted, never
-                    // evidence (see `unrecorded`): it keeps the session from
-                    // being complete, and may make it "made before
-                    // tracking", but is not a read that failed verification.
-                    if !t
-                        .read_paths
+                    // A save no record names is not a failed read: the
+                    // session is "made before tracking" (see
+                    // `complete_but_unrecorded`), and says so later.
+                    if t.read_paths
                         .iter()
-                        .all(|p| t.read_verified.contains(p) || t.unrecorded.contains(p))
+                        .any(|p| !t.read_verified.contains(p) && !t.unrecorded.contains(p))
                     {
                         return Err("Historical SRAM lacked a complete verified read; probes alone establish no origin".into());
                     }

@@ -11,6 +11,7 @@
 use super::backup::{CardBackup, SourceStorage, load_backup, record_path};
 use super::{CardError, CardFormat, CardHealth, io_error, read_card_bytes, report_bytes};
 use super::{sha256_hex, write_new_file};
+use crate::memory_card_inventory::restore_guard::RETROARCH_FOR_PLAYSTATION_CARDS;
 use crate::memory_card_inventory::restore_guard::{
     self, CardChange, CardWriteLease, ProcScanQuiescence, Ps2RecoveryOutcome, Ps2RestoreDiscovery,
     Ps2RestoreGuardOptions, Ps2RestoreJournal, create, ps2_card_binding,
@@ -34,7 +35,9 @@ use std::sync::Arc;
 const EMULATORS: [&str; 5] = [
     "pcsx2",
     "duckstation",
-    "retroarch",
+    // RetroArch, unless it provably has only cores loaded that cannot open
+    // a PlayStation card (a Game Boy game in RetroArch does not stop this).
+    RETROARCH_FOR_PLAYSTATION_CARDS,
     "rpcs3",
     "other playstation",
 ];
@@ -86,7 +89,7 @@ impl<'a> AnyEmulator<'a> {
                 let who = match self.running.get() {
                     Some("pcsx2") => "PCSX2",
                     Some("duckstation") => "DuckStation",
-                    Some("retroarch") => "RetroArch",
+                    Some(RETROARCH_FOR_PLAYSTATION_CARDS) => "RetroArch",
                     Some("rpcs3") => "RPCS3",
                     _ => "An emulator that uses memory cards",
                 };
@@ -256,6 +259,12 @@ impl RestorePreview {
         self.now.is_none()
     }
 
+    /// SHA-256 of the card as this preview read it (the restore is bound to
+    /// it); nothing if no card is there.
+    pub fn card_sha256(&self) -> Option<&str> {
+        self.now.as_ref().map(|now| now.sha256.as_str())
+    }
+
     /// The person was shown [`Self::folders_to_make`] and agreed.
     pub fn confirm_folders(&mut self) {
         self.folders_confirmed = true;
@@ -341,6 +350,13 @@ pub fn preview(
         )));
     }
     let saves_after: Vec<String> = report.saves.iter().map(|save| save.name.clone()).collect();
+    if backup.repair.is_some()
+        && (missing || !real_place(&backup.source).is_ok_and(|source| source == card))
+    {
+        return Err(CardError::Refused(
+            "a repaired card goes only back on the card it was made from".into(),
+        ));
+    }
     if missing {
         return Ok(RestorePreview {
             format: report.format,
@@ -357,6 +373,15 @@ pub fn preview(
         });
     }
     let now = read_card_bytes(&card)?;
+    if let Some(repair) = &backup.repair
+        && sha256_hex(&now) != repair.card_sha256
+    {
+        return Err(CardError::Refused(
+            "the card has changed since this repair was made (was a game saved?), so the \
+             repaired copy would lose that. Nothing was changed; repair the save again"
+                .into(),
+        ));
+    }
     let now_report = report_bytes(&card, &now);
     let card_unreadable =
         now_report.format == CardFormat::NotACard || now_report.health != CardHealth::Healthy;
@@ -595,6 +620,9 @@ fn record_previous(preview: &RestorePreview, previous: &Path, now: u64) -> Resul
         card_kind: report.format.label().to_string(),
         save_names: report.saves.iter().map(|save| save.name.clone()).collect(),
         source_storage: SourceStorage::of(&preview.card),
+        // Made by the restore itself; Undo keeps it while it can use it.
+        kind: super::backup::BackupKind::Automatic,
+        repair: None,
     };
     let record = serde_json::to_vec_pretty(&record)
         .map_err(|error| CardError::Io(format!("cannot write the backup record: {error}")))?;

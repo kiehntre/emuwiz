@@ -637,3 +637,307 @@ fn filename_only_sets_are_explained_as_such() {
     assert!(reason.contains("rests only on file names"), "{reason}");
     assert!(!reason.contains("out of date"), "{reason}");
 }
+
+/// The discs of `paths` as the player confirmed them, in that order.
+fn confirmed_set_with(paths: &[PathBuf]) -> MediaSet {
+    use crate::media_set::player_confirmed::{PlayerConfirmedOrder, player_confirmed_set};
+    let order = PlayerConfirmedOrder::capture(paths).unwrap();
+    let records: Vec<MediaRecord> = paths
+        .iter()
+        .map(|path| MediaRecord {
+            source: MediaSource {
+                path: path.clone(),
+                archive_member: None,
+            },
+            platform: Some("PSX".into()),
+            family: Some(MediaFamily::Optical),
+            format: "cue".into(),
+            availability: MediaAvailability::Observed,
+            evidence: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect();
+    player_confirmed_set(&order, &records).unwrap()
+}
+
+#[test]
+fn a_player_confirmed_order_gets_the_same_playlist_without_being_verified() {
+    let r = root("confirmed");
+    // Named so that nothing in the names gives the order the player chose.
+    let paths: Vec<PathBuf> = ["zeta.cue", "alpha.cue", "midway.cue"]
+        .iter()
+        .zip(1u16..)
+        .map(|(name, number)| {
+            let path = r.join(name);
+            write_disc(&path, number);
+            path
+        })
+        .collect();
+    let sets = vec![confirmed_set_with(&paths)];
+    assert_eq!(sets[0].state, MediaSetState::UnverifiedSet);
+    assert!(!sets[0].identity.verified);
+    let cache = r.join("playlists");
+    let extensions = ["cue".to_string(), "m3u".to_string()];
+    for (target, listed) in [
+        (duckstation(), None),
+        (retroarch(ProfileKind::Native), Some(&extensions[..])),
+        (retroarch(ProfileKind::Flatpak), Some(&extensions[..])),
+    ] {
+        // Whichever disc is selected, the playlist is the player's order.
+        let p = playlist(plan_multidisc_launch(
+            &sets, &paths[1], &target, listed, false, &cache,
+        ));
+        assert!(p.player_confirmed);
+        assert_eq!(p.discs, paths);
+        let staged = stage_multidisc_playlist(&sets, &p).unwrap();
+        let body = fs::read_to_string(&staged).unwrap();
+        let listed_discs: Vec<_> = body.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            listed_discs,
+            paths
+                .iter()
+                .map(|d| d.to_str().unwrap())
+                .collect::<Vec<_>>()
+        );
+        recheck_multidisc_playlist(&sets, &p).unwrap();
+    }
+    // A verified set says so; a confirmed one never does.
+    let v = root("confirmed-vs-verified");
+    let verified = vec![set(&v, 2)];
+    let p = playlist(plan_multidisc_launch(
+        &verified,
+        &disc(&v, 1),
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert!(!p.player_confirmed);
+
+    // A disc changed after Preview is refused at Launch, as for any set.
+    let p = playlist(plan_multidisc_launch(
+        &sets,
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    fs::write(paths[2].with_extension("bin"), vec![9u8; 4704]).unwrap();
+    let error = stage_multidisc_playlist(&sets, &p).unwrap_err();
+    assert!(error.contains("changed or disappeared"), "{error}");
+}
+
+#[test]
+fn an_unconfirmed_set_of_the_same_files_still_gets_no_playlist() {
+    let r = root("unconfirmed");
+    let paths: Vec<PathBuf> = (1..=2u16)
+        .map(|number| {
+            let path = disc(&r, number);
+            write_disc(&path, number);
+            path
+        })
+        .collect();
+    let mut plain = confirmed_set_with(&paths);
+    plain.identity.key.namespace = "provisional-title".into();
+    let reason = single(plan_multidisc_launch(
+        &[plain],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &r.join("playlists"),
+    ));
+    assert!(reason.contains("not verified"), "{reason}");
+}
+
+/// The set of `paths` with the catalogue's exact content hash on each disc.
+fn hashed_set_with(paths: &[PathBuf]) -> MediaSet {
+    let mut set = verified_set_with(paths);
+    for member in &mut set.members {
+        for representation in &mut member.representations {
+            let name = representation.record.source.path.file_name().unwrap();
+            let number = name
+                .to_string_lossy()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>();
+            for evidence in &mut representation.record.evidence {
+                evidence.content_hash = Some(format!("sha1:{number:0>40}"));
+            }
+        }
+    }
+    set
+}
+
+/// ORACLE 2026-12-06 (b): the playlist, and so the save, is named by content.
+/// A disc touched, moved or renamed between two launches keeps the name.
+#[test]
+fn the_playlist_name_follows_content_not_path_size_or_time() {
+    let r = root("stable-name");
+    let cache = r.join("playlists");
+    let first: Vec<PathBuf> = (1..=2).map(|n| disc(&r, n)).collect();
+    for (n, path) in first.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let before = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&first)],
+        &first[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    // Modification time changes.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&first[0])
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let touched = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&first)],
+        &first[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert_eq!(touched.playlist_path, before.playlist_path);
+    // Moved to another folder under another name.
+    let moved_root = r.join("renamed");
+    fs::create_dir_all(&moved_root).unwrap();
+    let moved: Vec<PathBuf> = (1..=2)
+        .map(|n| moved_root.join(format!("Renamed Game (Disc {n}).cue")))
+        .collect();
+    for (n, path) in moved.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let after = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&moved)],
+        &moved[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    assert_eq!(after.playlist_path, before.playlist_path);
+    // The playlist itself lists the discs where they are now.
+    let staged = stage_multidisc_playlist(&[hashed_set_with(&moved)], &after).unwrap();
+    assert!(
+        fs::read_to_string(staged)
+            .unwrap()
+            .contains("Renamed Game (Disc 1).cue")
+    );
+}
+
+/// ORACLE condition 2: when a set gains catalogue hashes its name changes
+/// once (set id to content); the earlier names are kept for the carry-over.
+#[test]
+fn a_set_that_gains_hashes_remembers_its_set_id_and_old_path_names() {
+    let r = root("earlier-names");
+    let paths: Vec<PathBuf> = (1..=2).map(|n| disc(&r, n)).collect();
+    for (n, path) in paths.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let unhashed = super::super::media_handoff::playlist_names(&verified_set_with(&paths), &paths);
+    let hashed = super::super::media_handoff::playlist_names(&hashed_set_with(&paths), &paths);
+    assert_ne!(unhashed.current, hashed.current);
+    assert_eq!(
+        hashed.earlier.first(),
+        Some(&unhashed.current),
+        "set-id name first"
+    );
+    assert_eq!(
+        hashed.earlier.len(),
+        2,
+        "and the old path digest: {hashed:?}"
+    );
+    assert_eq!(
+        unhashed.earlier.len(),
+        1,
+        "an unhashed set has only the old path name"
+    );
+    assert_eq!(unhashed.earlier[0], hashed.earlier[1]);
+}
+
+/// Review of #774 (R2): a set the player confirmed, later covered by a
+/// catalogue set (its discs gained hashes), is named by content from then
+/// on; the save under its confirmed name is still offered to carry over.
+#[test]
+fn a_confirmed_set_covered_by_a_catalogue_set_keeps_its_earlier_save_offered() {
+    use crate::media_set::player_confirmed::{
+        PlayerConfirmedOrder, PlayerConfirmedStore, player_confirmed_set,
+    };
+    let r = root("confirmed-then-catalogue");
+    let paths: Vec<PathBuf> = (1..=2).map(|n| disc(&r, n)).collect();
+    for (n, path) in paths.iter().enumerate() {
+        write_disc(path, n as u16 + 1);
+    }
+    let store = PlayerConfirmedStore::at(r.join("player-confirmed-disc-orders.json"));
+    store
+        .confirm(PlayerConfirmedOrder::capture(&paths).unwrap())
+        .unwrap();
+    let order = store.load().unwrap().remove(0);
+    let records: Vec<MediaRecord> = paths
+        .iter()
+        .map(|path| MediaRecord {
+            source: MediaSource {
+                path: path.clone(),
+                archive_member: None,
+            },
+            platform: Some("PSX".into()),
+            family: Some(MediaFamily::Optical),
+            format: "cue".into(),
+            availability: MediaAvailability::Observed,
+            evidence: Vec::new(),
+            warnings: Vec::new(),
+        })
+        .collect();
+    let cache = r.join("playlists");
+    let confirmed = playlist(plan_multidisc_launch(
+        &[player_confirmed_set(&order, &records).unwrap()],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    let catalogue = playlist(plan_multidisc_launch(
+        &[hashed_set_with(&paths)],
+        &paths[0],
+        &duckstation(),
+        None,
+        false,
+        &cache,
+    ));
+    let confirmed_name = confirmed
+        .playlist_path
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(catalogue.playlist_path, confirmed.playlist_path);
+    // The catalogue set alone does not know the confirmed name.
+    assert!(!catalogue.earlier_names.contains(&confirmed_name));
+
+    let saves = r.join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    fs::write(
+        saves.join(format!("{confirmed_name}.srm")),
+        b"confirmed progress",
+    )
+    .unwrap();
+    let answers = r.join("answers.json");
+    let without = super::super::multidisc_saves::check_playlist_saves(&saves, &catalogue, &answers);
+    assert!(without.offered.is_empty());
+    let with = super::super::multidisc_saves::check_playlist_saves_with_confirmations(
+        &saves, &catalogue, &answers, &store,
+    );
+    assert_eq!(with.offered.len(), 1, "{with:?}");
+    assert_eq!(
+        with.offered[0].path,
+        saves.join(format!("{confirmed_name}.srm"))
+    );
+}

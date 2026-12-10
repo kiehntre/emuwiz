@@ -116,6 +116,7 @@ impl World {
                 platform_id: "ZX Spectrum".into(),
                 core_library: core,
                 content_path: self.path.clone(),
+                staged_from: None,
             },
         }
     }

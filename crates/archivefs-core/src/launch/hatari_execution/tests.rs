@@ -70,8 +70,8 @@ fn preflight_rechecks_config_content_and_executable() {
 }
 
 #[test]
-fn same_path_content_replacement_and_symlink_are_rejected() {
-    let (_dir, mut request, roots) = setup();
+fn same_path_content_replacement_is_rejected() {
+    let (_dir, request, roots) = setup();
     std::fs::write(&request.selected_content_path, b"replacement").unwrap();
     assert_eq!(
         preflight_hatari_launch(&request, &roots, &identity())
@@ -79,15 +79,41 @@ fn same_path_content_replacement_and_symlink_are_rejected() {
             .kind,
         HatariLaunchPreflightErrorKind::ContentChangedBeforeSpawn
     );
-    request.expected_content_identity = None;
-    let other = request.selected_content_path.with_file_name("other.st");
-    std::fs::write(&other, b"other").unwrap();
-    std::fs::remove_file(&request.selected_content_path).unwrap();
-    std::os::unix::fs::symlink(other, &request.selected_content_path).unwrap();
+}
+
+#[test]
+fn a_library_link_to_the_disk_launches_and_a_retargeted_or_broken_one_is_refused() {
+    let (dir, mut request, roots) = setup();
+    let real = request.selected_content_path.clone();
+    let library = dir.path().join("library");
+    std::fs::create_dir(&library).unwrap();
+    let link = library.join("Linked Game.st");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    request.selected_content_path = link.clone();
+    request.expected_content_identity = Some(
+        crate::launch::linked_content::linked_file_identity(&link)
+            .expect("the row is a link")
+            .expect("the link is usable"),
+    );
+    // The command names the row (link) path; the session then runs on a
+    // private copy of the disk it leads to, and the original is untouched.
+    let command = preflight_hatari_launch(&request, &roots, &identity()).unwrap();
+    assert_eq!(command.selection.content_path, link);
+    assert_eq!(std::fs::read(&real).unwrap(), b"disk");
+    // The link now leads to another disk: refused.
+    let other = dir.path().join("other.st");
+    std::fs::write(&other, b"another disk").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
     assert_eq!(
         preflight_hatari_launch(&request, &roots, &identity())
             .unwrap_err()
             .kind,
-        HatariLaunchPreflightErrorKind::ContentIsSymlink
+        HatariLaunchPreflightErrorKind::ContentChangedBeforeSpawn
     );
+    // The link leads nowhere: refused with the cause.
+    std::fs::remove_file(&other).unwrap();
+    let error = preflight_hatari_launch(&request, &roots, &identity()).unwrap_err();
+    assert_eq!(error.kind, HatariLaunchPreflightErrorKind::ContentIsSymlink);
+    assert!(error.detail.contains("not there"), "{}", error.detail);
 }

@@ -1,0 +1,820 @@
+//! The Cheats Centre's "Known discoveries" section: a private, read-only list
+//! of discoveries published by others that nobody here has tested. Shown and
+//! searched only: nothing in it is turned on, installed or written anywhere.
+//! The list is the person's own file (auto-read from `known-discoveries/
+//! index.json` in the EmuWiz data folder, or chosen by hand for the session).
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use archivefs_core::patch_manager::{
+    KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownLoading, KnownTier,
+    MuseumKind, load_known_discoveries,
+};
+use eframe::egui;
+
+use super::library::Game;
+use super::museum_explore::Explore;
+use crate::ui::page_kit::{self as kit, Chip};
+use crate::ui::theme::blue;
+
+/// The most rows listed for one game or one search.
+const MAX_ROWS: usize = 30;
+
+type Loaded = Result<Arc<KnownDiscoveries>, String>;
+
+enum Load {
+    NotAsked,
+    Loading(Receiver<Option<(PathBuf, Loaded)>>),
+    Ready(Arc<KnownDiscoveries>),
+    Failed(String),
+    /// Nothing was found in the data folder; waiting for a chosen file.
+    Absent,
+}
+
+pub(super) struct KnownView {
+    load: Load,
+    query: String,
+    /// Search results, recomputed only when the query or the list changes.
+    found: Vec<KnownDiscovery>,
+    found_for: Option<(String, Option<MuseumKind>)>,
+    /// The Museum group being browsed; `None` shows nothing until a search.
+    kind: Option<MuseumKind>,
+    /// Entries for the picked game, recomputed only when the game changes.
+    for_game: Vec<(KnownDiscovery, KnownFit, bool)>,
+    for_game_key: Option<(String, String, Option<String>)>,
+    /// Where the loaded list lives; its `evidence` folder holds screenshots.
+    list_folder: Option<PathBuf>,
+    thumbs: Thumbs,
+    explore: Explore,
+}
+
+impl Default for KnownView {
+    fn default() -> Self {
+        Self {
+            load: Load::NotAsked,
+            query: String::new(),
+            found: Vec::new(),
+            found_for: None,
+            kind: None,
+            for_game: Vec::new(),
+            for_game_key: None,
+            list_folder: None,
+            thumbs: Thumbs::default(),
+            explore: Explore::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for KnownView {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("KnownView")
+    }
+}
+
+fn start_load(ctx: &egui::Context, chosen: Option<PathBuf>) -> Load {
+    let (sender, receiver) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let path = chosen.or_else(|| {
+            archivefs_core::app_dirs::data_path("known-discoveries")
+                .ok()
+                .map(|folder| folder.join("index.json"))
+                .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        });
+        let answer = path.map(|path| {
+            let loaded = load_known_discoveries(&path)
+                .map(Arc::new)
+                .map_err(|error| error.to_string());
+            (path, loaded)
+        });
+        let _ = sender.send(answer);
+        ctx.request_repaint();
+    });
+    Load::Loading(receiver)
+}
+
+impl KnownView {
+    fn poll(&mut self, ctx: &egui::Context) {
+        if matches!(self.load, Load::NotAsked) {
+            self.load = start_load(ctx, None);
+        }
+        let Load::Loading(receiver) = &self.load else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Some((path, Ok(list)))) => {
+                self.list_folder = path.parent().map(Path::to_path_buf);
+                self.thumbs = Thumbs::default();
+                self.load = Load::Ready(list);
+                self.found_for = None;
+                self.for_game_key = None;
+            }
+            Ok(Some((_, Err(message)))) => self.load = Load::Failed(message),
+            Ok(None) => self.load = Load::Absent,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100))
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.load = Load::Failed("reading was interrupted".to_string())
+            }
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
+        self.poll(ui.ctx());
+        self.explore.poll(ui.ctx());
+        kit::section_title(ui, "4 · Known discoveries");
+        ui.label(
+            egui::RichText::new(
+                "Hidden developer features, menus, passwords and codes. Each entry says how far it is \
+                 established: Verified (tested), Research finding, Unresolved lead, or Known, not \
+                 tested. Nothing here is turned on or installed by EmuWiz: read it, copy it and try \
+                 it yourself, with your saves backed up.",
+            )
+            .size(kit::BODY)
+            .color(blue::SECONDARY_TEXT),
+        );
+        ui.add_space(6.0);
+        let mut choose = false;
+        match &self.load {
+            Load::NotAsked | Load::Loading(_) => {
+                ui.label(egui::RichText::new("Reading your discoveries list…").size(kit::BODY));
+            }
+            Load::Absent => {
+                ui.label(
+                    egui::RichText::new(
+                        "No discoveries list is loaded. Choose your own list file (read in place, \
+                         never copied), or put it at known-discoveries/index.json in the EmuWiz \
+                         data folder.",
+                    )
+                    .size(kit::BODY),
+                );
+                choose = kit::secondary_button(ui, "Choose discoveries file…").clicked();
+            }
+            Load::Failed(message) => {
+                ui.label(
+                    egui::RichText::new(format!("That file could not be used: {message}"))
+                        .size(kit::BODY)
+                        .color(ui.visuals().error_fg_color),
+                );
+                choose = kit::secondary_button(ui, "Choose another file…").clicked();
+            }
+            Load::Ready(list) => {
+                let list = list.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} entries in your list", list.len()))
+                            .size(kit::SMALL),
+                    );
+                    choose = kit::secondary_button(ui, "Choose another file…").clicked();
+                });
+                self.show_list(ui, &list, game);
+            }
+        }
+        self.thumbs.show_enlarged(ui.ctx());
+        if choose
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Discoveries list", &["json"])
+                .pick_file()
+        {
+            self.load = start_load(ui.ctx(), Some(path));
+        }
+    }
+
+    fn show_list(&mut self, ui: &mut egui::Ui, list: &Arc<KnownDiscoveries>, game: Option<&Game>) {
+        if let Some(game) = game {
+            let file_sha1 = game_sha1(game);
+            let key = (game.platform.clone(), game.title.clone(), file_sha1.clone());
+            if self.for_game_key.as_ref() != Some(&key) {
+                let mut kept: Vec<(KnownDiscovery, KnownFit, bool)> = list
+                    .for_game(&game.platform, &game.title, file_sha1.as_deref())
+                    .into_iter()
+                    .map(|entry| {
+                        (
+                            entry.clone(),
+                            entry.fit(file_sha1.as_deref()),
+                            entry.is_truncated_name_match(&game.title),
+                        )
+                    })
+                    .collect();
+                // Confirmed first, then possible, unchecked and other versions.
+                kept.sort_by_key(|(entry, fit, _)| (*fit, entry.tier()));
+                kept.truncate(MAX_ROWS);
+                self.for_game = kept;
+                self.for_game_key = Some(key);
+            }
+            kit::section_title(ui, "Known for this game");
+            if self.for_game.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "Nothing in your list has this exact system and game name. Other regions \\
+                         and revisions are never matched by name.",
+                    )
+                    .size(kit::BODY),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \\
+                         Nothing here is applied for you: read it and try it yourself.",
+                    )
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+                );
+                let mut want = None;
+                let mut env = RowEnv {
+                    thumbs: &mut self.thumbs,
+                    folder: self.list_folder.as_deref(),
+                    explore: &mut self.explore,
+                    want: &mut want,
+                };
+                for (entry, fit, truncated) in &self.for_game {
+                    row(ui, entry, Some(*fit), *truncated, &mut env);
+                }
+                if let Some(entry) = want {
+                    self.explore
+                        .start(ui.ctx(), &entry, game.archive.absolute_path.clone());
+                }
+            }
+        }
+        kit::section_title(ui, "Search all discoveries");
+        let counts = list.kind_counts();
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.kind.is_none(), "All").clicked() {
+                self.kind = None;
+            }
+            for (kind, count) in MuseumKind::ALL.into_iter().zip(counts) {
+                let label = format!("{} ({count})", kind.label());
+                if ui
+                    .selectable_label(self.kind == Some(kind), label)
+                    .clicked()
+                {
+                    self.kind = Some(kind);
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(match self.kind {
+                None => "Search, or pick a group to browse it.",
+                Some(MuseumKind::Playable) => {
+                    "Verified discoveries you can open in a disposable session with Explore."
+                }
+                Some(MuseumKind::Documented) => {
+                    "Findings and published codes to read; nobody here has made them playable."
+                }
+                Some(MuseumKind::Mystery) => {
+                    "Unfinished discoveries: what is known, what was tried and where to look next."
+                }
+                Some(MuseumKind::Limited) => {
+                    "Discoveries the emulator cannot show yet: Explore is not offered."
+                }
+            })
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .hint_text("Game, system or kind (for example: ristar debug)…")
+                .font(egui::FontId::proportional(kit::BODY))
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(kit::GAP);
+        let query = self.query.trim().to_string();
+        if query.is_empty() && self.kind.is_none() {
+            self.found.clear();
+            self.found_for = None;
+            return;
+        }
+        let key = (query.clone(), self.kind);
+        if self.found_for.as_ref() != Some(&key) {
+            self.found = list
+                .browse(&query, self.kind, MAX_ROWS)
+                .into_iter()
+                .cloned()
+                .collect();
+            self.found_for = Some(key);
+        }
+        if self.found.is_empty() {
+            ui.label(egui::RichText::new("No known discovery matches.").size(kit::BODY));
+        }
+        let mut want = None;
+        let mut env = RowEnv {
+            thumbs: &mut self.thumbs,
+            folder: self.list_folder.as_deref(),
+            explore: &mut self.explore,
+            want: &mut want,
+        };
+        for entry in &self.found {
+            row(ui, entry, None, false, &mut env);
+        }
+    }
+}
+
+/// The unfinished-discovery card: what is known, what was tried, where to
+/// look next. Credit fields appear only when they have content.
+fn mystery_card(ui: &mut egui::Ui, mystery: &archivefs_core::patch_manager::KnownMystery) {
+    let part = |ui: &mut egui::Ui, title: &str, lines: &[String]| {
+        if lines.is_empty() {
+            return;
+        }
+        ui.label(
+            egui::RichText::new(title)
+                .size(kit::SMALL)
+                .strong()
+                .color(blue::SECONDARY_TEXT),
+        );
+        for line in lines {
+            ui.label(egui::RichText::new(line).size(kit::BODY));
+        }
+    };
+    part(ui, "What we know", &mystery.what_we_know);
+    part(ui, "What was tried", &mystery.attempted);
+    part(ui, "Where to look next", &mystery.next_leads);
+    part(ui, "Solved by", &mystery.solved_by);
+    part(ui, "Contributions", &mystery.contributions);
+}
+
+/// The Explore part of a row: the button on a confirmed game, the reason
+/// otherwise, and what the disposable session is doing.
+fn explore_section(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    fit: Option<KnownFit>,
+    env: &mut RowEnv<'_>,
+) {
+    // Only a verified discovery with a recipe is offered; notes and leads
+    // that merely carry launch data stay cards to read.
+    if entry.launch.is_none()
+        || entry.compat_limit().is_some()
+        || entry.tier() != Some(KnownTier::Verified)
+    {
+        return;
+    }
+    match fit {
+        None => {
+            ui.label(
+                egui::RichText::new("Open this game's own page to explore it with your copy.")
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+            return;
+        }
+        Some(KnownFit::Exact) => {}
+        Some(_) => {
+            ui.label(
+                egui::RichText::new(
+                    "Explore needs your game file to be the exact version this was verified on.",
+                )
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+            return;
+        }
+    }
+    if entry.loading_level() == KnownLoading::Headless {
+        ui.label(
+            egui::RichText::new(
+                "Verified in the emulator core only, so it may behave differently in RetroArch.",
+            )
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+    }
+    if entry.exploration_level() != KnownExploration::Verified {
+        ui.label(
+            egui::RichText::new("Only part of this has been explored, or none of it yet.")
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
+    let mine = env.explore.entry() == Some(entry.id.as_str());
+    if kit::primary_button(ui, "Explore this in a disposable session").clicked()
+        && !env.explore.busy()
+    {
+        *env.want = Some(entry.clone());
+    }
+    if env.explore.busy() && !mine {
+        ui.label(
+            egui::RichText::new("Another exploration is running; close it first.").size(kit::SMALL),
+        );
+    }
+    if mine {
+        match &*env.explore {
+            Explore::Preparing { .. } => {
+                ui.label(
+                    egui::RichText::new("Checking your game and core, then starting RetroArch…")
+                        .size(kit::BODY),
+                );
+            }
+            Explore::Running { instructions, .. } => {
+                for line in instructions {
+                    ui.label(egui::RichText::new(format!("• {line}")).size(kit::BODY));
+                }
+            }
+            Explore::Failed { message, .. } => {
+                ui.label(
+                    egui::RichText::new(message)
+                        .size(kit::BODY)
+                        .color(ui.visuals().error_fg_color),
+                );
+            }
+            Explore::Idle => {}
+        }
+    }
+}
+
+/// The game's SHA-1 when a DAT match or a saved hash knows it.
+fn game_sha1(game: &Game) -> Option<String> {
+    [&game.dat_exact_hashes, &game.saved_hashes]
+        .into_iter()
+        .flatten()
+        .find_map(|hashes| hashes.sha1.clone())
+        .filter(|sha1| !sha1.trim().is_empty())
+}
+
+fn row(
+    ui: &mut egui::Ui,
+    entry: &KnownDiscovery,
+    fit: Option<KnownFit>,
+    truncated: bool,
+    env: &mut RowEnv<'_>,
+) {
+    let tier = entry.tier().unwrap_or(KnownTier::KnownUntested);
+    let chip = match tier {
+        KnownTier::Verified => Chip::Good,
+        KnownTier::ResearchNote => Chip::Neutral,
+        KnownTier::Lead | KnownTier::KnownUntested => Chip::Attention,
+    };
+    kit::card_frame(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(&entry.title)
+                    .size(kit::H3)
+                    .strong()
+                    .color(blue::PRIMARY_TEXT),
+            );
+            kit::status_chip(ui, tier.label(), chip);
+            match entry.kind() {
+                MuseumKind::Playable => kit::status_chip(ui, "Playable", Chip::Good),
+                MuseumKind::Documented => kit::status_chip(ui, "Documented", Chip::Neutral),
+                MuseumKind::Mystery => kit::status_chip(ui, "Unsolved mystery", Chip::Attention),
+                MuseumKind::Limited => kit::status_chip(ui, "Emulator limit", Chip::Problem),
+            };
+            if let Some(provenance) = &entry.provenance {
+                match provenance.class.as_str() {
+                    "rosetta_finding" => kit::status_chip(ui, "Our own finding", Chip::Neutral),
+                    "publicly_documented" => {
+                        kit::status_chip(ui, "Public reference (link only)", Chip::Neutral)
+                    }
+                    _ => kit::status_chip(ui, "Source not classified", Chip::Neutral),
+                };
+            }
+            match fit {
+                Some(KnownFit::Exact) => {
+                    kit::status_chip(ui, "Matches your file exactly", Chip::Good);
+                }
+                Some(_) => {
+                    kit::status_chip(
+                        ui,
+                        "Same title, not confirmed for your file",
+                        Chip::Attention,
+                    );
+                }
+                None => {}
+            }
+        });
+        ui.label(
+            egui::RichText::new(format!(
+                "{} · {}{}",
+                entry.game,
+                entry.system,
+                if entry.category.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", entry.category.replace('_', " "))
+                }
+            ))
+            .size(kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
+        );
+        if !entry.revision.is_empty() || !entry.sha1.is_empty() {
+            let short: String = entry.sha1.chars().take(8).collect();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Made for: {}{}{}. Check your copy is that exact version.",
+                    entry.revision,
+                    if entry.revision.is_empty() || short.is_empty() {
+                        ""
+                    } else {
+                        " · "
+                    },
+                    if short.is_empty() {
+                        String::new()
+                    } else {
+                        format!("sha1 {short}…")
+                    },
+                ))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
+        if truncated {
+            ui.label(
+                egui::RichText::new(
+                    "The name in the list is a shortened N64 header name that begins this title: \
+                     a possible match, not confirmed.",
+                )
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
+        let loading = entry.loading_level();
+        if loading != KnownLoading::NotStated {
+            ui.horizontal_wrapped(|ui| {
+                match loading {
+                    KnownLoading::RetroArch => {
+                        kit::status_chip(ui, "Loading verified in RetroArch", Chip::Good)
+                    }
+                    _ => kit::status_chip(
+                        ui,
+                        "Verified in the emulator core only, not yet in RetroArch",
+                        Chip::Attention,
+                    ),
+                };
+                match entry.exploration_level() {
+                    KnownExploration::Verified => {
+                        kit::status_chip(ui, "Playable exploration verified", Chip::Good)
+                    }
+                    KnownExploration::Partly => {
+                        kit::status_chip(ui, "Exploration partly verified", Chip::Attention)
+                    }
+                    KnownExploration::NotReproduced => {
+                        kit::status_chip(ui, "Exploration not reproduced", Chip::Problem)
+                    }
+                    KnownExploration::Untested => {
+                        kit::status_chip(ui, "Exploration not tested", Chip::Neutral)
+                    }
+                };
+            });
+        }
+        if !entry.tested.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("Tested: {}", entry.tested))
+                    .size(kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
+        if !entry.text.is_empty() {
+            ui.label(egui::RichText::new(&entry.text).size(kit::BODY));
+            if kit::secondary_button(ui, "Copy steps").clicked() {
+                ui.ctx().copy_text(entry.text.clone());
+            }
+        }
+        let code = if fit == Some(KnownFit::Other) {
+            // A code for another revision is described, never offered to copy.
+            None
+        } else {
+            entry.code()
+        };
+        match code {
+            Some(code) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(code).monospace().size(kit::BODY));
+                    if kit::secondary_button(ui, "Copy code").clicked() {
+                        ui.ctx().copy_text(code.to_string());
+                    }
+                });
+            }
+            None if fit == Some(KnownFit::Other) && entry.code().is_some() => {
+                ui.label(
+                    egui::RichText::new(
+                        "Its code is for another version, so it is not offered to copy.",
+                    )
+                    .size(kit::SMALL),
+                );
+            }
+            None if entry.text.is_empty() => {
+                ui.label(egui::RichText::new("A note only: no code to copy.").size(kit::SMALL));
+            }
+            None => {}
+        }
+        if let Some(provenance) = entry.provenance.as_ref().filter(|p| !p.reuse.is_empty()) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Source and licence: {}",
+                    provenance.reuse.join(" · ")
+                ))
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
+        if let Some(limit) = entry.compat_limit() {
+            ui.label(
+                egui::RichText::new(format!("Emulator limit: {limit}. Explore is not offered."))
+                    .size(kit::BODY)
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+        if let Some(mystery) = &entry.mystery {
+            mystery_card(ui, mystery);
+        }
+        explore_section(ui, entry, fit, env);
+        let names = entry.evidence_files();
+        if !names.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for name in names {
+                    match env.thumbs.texture(ui.ctx(), env.folder, &entry.id, name) {
+                        Some(texture) => {
+                            let size = texture.size_vec2();
+                            let scale = (160.0 / size.x).min(120.0 / size.y).min(1.0);
+                            let response = ui
+                                .add(egui::ImageButton::new((texture.id(), size * scale)))
+                                .on_hover_text(format!("{name}: click to enlarge"));
+                            if response.clicked() {
+                                env.thumbs.enlarged = Some(format!("{}/{name}", entry.id));
+                            }
+                        }
+                        None => {
+                            ui.label(egui::RichText::new("Screenshot…").size(kit::SMALL));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    ui.add_space(6.0);
+}
+
+/// The biggest screenshot file read, and the biggest side kept in memory.
+const MAX_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_EVIDENCE_SIDE: usize = 1280;
+
+enum Thumb {
+    Loading(Receiver<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle),
+    Missing,
+}
+
+/// Screenshots shown with discoveries: read only from the `evidence` folder
+/// beside the list, on a worker thread, one plain image file each.
+#[derive(Default)]
+struct Thumbs {
+    map: HashMap<String, Thumb>,
+    enlarged: Option<String>,
+}
+
+/// What a row needs to draw its screenshots.
+struct RowEnv<'a> {
+    thumbs: &'a mut Thumbs,
+    folder: Option<&'a Path>,
+    explore: &'a mut Explore,
+    /// Set when the person pressed Explore on an entry.
+    want: &'a mut Option<KnownDiscovery>,
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Reads one screenshot: `<folder>/evidence/<id>/<name>` must be a plain file
+/// (no link) that stays inside the evidence folder, within the size cap.
+fn read_evidence(folder: &Path, id: &str, name: &str) -> Option<egui::ColorImage> {
+    if !safe_id(id) {
+        return None;
+    }
+    let root = std::fs::canonicalize(folder.join("evidence")).ok()?;
+    let path = root.join(id).join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_EVIDENCE_BYTES {
+        return None;
+    }
+    if !std::fs::canonicalize(&path).ok()?.starts_with(&root) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let rgba = image::load_from_memory(&bytes)
+        .ok()?
+        .thumbnail(MAX_EVIDENCE_SIDE as u32, MAX_EVIDENCE_SIDE as u32)
+        .to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
+}
+
+impl Thumbs {
+    /// The texture for one screenshot, starting its load the first time.
+    fn texture(
+        &mut self,
+        ctx: &egui::Context,
+        folder: Option<&Path>,
+        id: &str,
+        name: &str,
+    ) -> Option<egui::TextureHandle> {
+        let key = format!("{id}/{name}");
+        let thumb = self.map.entry(key.clone()).or_insert_with(|| {
+            let Some(folder) = folder.map(Path::to_path_buf) else {
+                return Thumb::Missing;
+            };
+            let (sender, receiver) = channel();
+            let (id, name, repaint) = (id.to_string(), name.to_string(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = sender.send(read_evidence(&folder, &id, &name));
+                repaint.request_repaint();
+            });
+            Thumb::Loading(receiver)
+        });
+        if let Thumb::Loading(receiver) = thumb {
+            match receiver.try_recv() {
+                Ok(Some(image)) => {
+                    *thumb =
+                        Thumb::Ready(ctx.load_texture(key, image, egui::TextureOptions::LINEAR))
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => *thumb = Thumb::Missing,
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100))
+                }
+            }
+        }
+        match thumb {
+            Thumb::Ready(texture) => Some(texture.clone()),
+            _ => None,
+        }
+    }
+
+    /// The enlarged view, closed by its button or Escape.
+    fn show_enlarged(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.enlarged.clone() else {
+            return;
+        };
+        let Some(Thumb::Ready(texture)) = self.map.get(&key) else {
+            self.enlarged = None;
+            return;
+        };
+        let mut open = true;
+        let limit = ctx.screen_rect().size() * 0.85;
+        egui::Window::new("Screenshot")
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let size = texture.size_vec2();
+                let scale = (limit.x / size.x).min(limit.y / size.y).min(2.0);
+                ui.add(egui::Image::new((texture.id(), size * scale)));
+                if kit::secondary_button(ui, "Close").clicked() {
+                    self.enlarged = None;
+                }
+            });
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.enlarged = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::patch_manager::parse_known_discoveries;
+
+    const LIST: &str = r#"{"version":2,"entries":[
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"verified","kind":"button_sequence","title":"Warp","text":"Pause, then A+B.","revision":"USA","sha1":"34deb427aaaa","tested":"emulator"},
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"research_note","kind":"note","title":"Note","text":"Found a test string."},
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"lead","kind":"note","title":"Lead","text":"Unresolved."},
+      {"system":"Sega - Mega Drive - Genesis","game":"G (USA)","tier":"known_untested","kind":"code","title":"Published","native":{"format":"retroarch_cht","code":"1234"}}
+    ]}"#;
+
+    #[test]
+    fn every_tier_draws_readably_at_every_scale_without_applying_anything() {
+        let list = parse_known_discoveries(LIST.as_bytes()).unwrap();
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(scale);
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut thumbs = Thumbs::default();
+                        let mut explore = Explore::default();
+                        let mut want = None;
+                        let mut env = RowEnv {
+                            thumbs: &mut thumbs,
+                            folder: None,
+                            explore: &mut explore,
+                            want: &mut want,
+                        };
+                        for entry in list.search("", 10) {
+                            row(ui, entry, None, false, &mut env);
+                        }
+                    });
+                });
+            }
+        }
+        // Every entry is a plain, never-enabled record.
+        assert_eq!(list.search("", 10).len(), 4);
+    }
+}

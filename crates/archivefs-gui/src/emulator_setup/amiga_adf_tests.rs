@@ -7,6 +7,7 @@ use crate::launch_readiness_page::{
     TypedLaunchRequest, gamer_play_action,
 };
 use archivefs_core::emulator_environment::retroarch::RetroArchEnvironmentReport;
+use archivefs_core::launch::local_adf_media;
 use archivefs_core::launch::{LaunchContainerKind, LaunchContentRef, build_launch_plan};
 use std::fs;
 
@@ -79,6 +80,19 @@ fn identity() -> AmigaAdfLaunchIdentity {
 }
 
 fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
+    let (inputs, _, action) = plan_and_play(lab, &[]);
+    (inputs, action)
+}
+
+/// [`play`] with remembered emulator choices, also returning the plan.
+fn plan_and_play(
+    lab: &Lab,
+    remembered: &[archivefs_core::launch::RememberedPreference],
+) -> (
+    AdfLaunchInputs,
+    archivefs_core::launch::LaunchPlan,
+    GamerPlayAction,
+) {
     let inputs = inputs_for(
         &identity(),
         &lab.adf,
@@ -102,10 +116,10 @@ fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             profiles: Vec::new(),
             diagnostics: Vec::new(),
         },
-        &[],
+        remembered,
     );
     let input = LaunchReadinessInput::Plan {
-        plan,
+        plan: plan.clone(),
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
@@ -127,12 +141,14 @@ fn play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
             ipf_zip: Vec::new(),
+            #[cfg(target_os = "linux")]
+            amiberry_adf: inputs.amiberry.clone(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
     };
     let action = gamer_play_action(&input);
-    (inputs, action)
+    (inputs, plan, action)
 }
 
 #[test]
@@ -246,6 +262,8 @@ fn local_play(lab: &Lab) -> (AdfLaunchInputs, GamerPlayAction) {
             requests: Vec::new(),
             adf: inputs.requests.clone(),
             ipf_zip: Vec::new(),
+            #[cfg(target_os = "linux")]
+            amiberry_adf: Vec::new(),
         }),
         #[cfg(target_os = "linux")]
         shadps4: None,
@@ -329,8 +347,10 @@ fn an_unverified_single_floppy_plays_through_the_local_media_route() {
     let command = preflight_local(&request, &lab).expect("launchable");
     let mut media = std::ffi::OsString::from("--floppy-drive-0=");
     media.push(&lab.adf);
-    assert_eq!(command.arguments.len(), 2);
+    assert_eq!(command.arguments.len(), 3);
     assert_eq!(command.arguments[1], media);
+    // A library disk is never written: saves go to FS-UAE's own file.
+    assert_eq!(command.arguments[2], "--writable-floppy-images=0");
     assert_eq!(fs::read(&lab.adf).unwrap(), before);
 }
 
@@ -548,3 +568,7 @@ fn the_local_route_needs_an_amiga_library_platform() {
     );
     assert!(inputs.requests.is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "amiga_adf_amiberry_tests.rs"]
+mod amiberry;

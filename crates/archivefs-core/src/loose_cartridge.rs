@@ -1,4 +1,4 @@
-//! Loose `.bin` cartridge ROMs in a system's own folder.
+//! Loose `.bin` cartridge ROMs (and Atari 2600 `.rom`) in a system's own folder.
 //!
 //! `.bin` is shared by most cartridge systems and by countless non-game
 //! files, so on its own it is only ever a Mega Drive corroboration candidate.
@@ -87,12 +87,16 @@ impl LooseCartridge {
 /// system is one of [`PLATFORMS`]. Name-only: no file is read.
 pub fn candidate_platform(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
-    if !extension.eq_ignore_ascii_case("bin") {
+    let is_bin = extension.eq_ignore_ascii_case("bin");
+    // Stella documents `.rom` for Atari 2600 cartridges. `.rom` stays unclaimed
+    // for every other system, where it means something else.
+    let is_atari_rom = extension.eq_ignore_ascii_case("rom");
+    if !is_bin && !is_atari_rom {
         return None;
     }
     let folder = path.parent()?.file_name()?.to_str()?;
     let platform = crate::folder_platform_alias(folder)?;
-    PLATFORMS.contains(&platform).then_some(platform)
+    (PLATFORMS.contains(&platform) && (is_bin || platform == "Atari2600")).then_some(platform)
 }
 
 /// Whether `size` bytes starting with `header` fit `platform`'s cartridge
@@ -345,28 +349,31 @@ fn member_bytes_equal(zip: &Path, expected: &[u8]) -> bool {
 }
 
 /// The whole file when it is a regular file of at most `limit` bytes, opened
-/// without following symbolic links and without blocking on a FIFO.
+/// without blocking on a FIFO. A link is followed only for a library row
+/// reached through one, by the library's link rules.
 /// `Ok(None)`: not a regular file, or too large.
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
-    let safe =
-        match crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none()) {
-            Ok(safe) => safe,
-            // A structural refusal (symlink, FIFO, device, directory, odd
-            // path) means "not a cartridge"; a failed or racing read of a
-            // file that exists is an error to report.
-            Err(refusal) => {
-                use crate::safe_read::SafeReadRefusal as Refusal;
-                return match refusal {
-                    Refusal::Unreadable(detail)
-                    | Refusal::OpenFailed(detail)
-                    | Refusal::UnresolvableTarget(detail) => Err(std::io::Error::other(detail)),
-                    Refusal::ChangedWhileOpening => Err(std::io::Error::other(
-                        "the file changed while it was being opened",
-                    )),
-                    _ => Ok(None),
-                };
-            }
-        };
+    let safe = match crate::scan_links::open_scanned_row(path) {
+        Ok(safe) => safe,
+        // A structural refusal (symlink, FIFO, device, directory, odd
+        // path) means "not a cartridge"; a failed or racing read of a
+        // file that exists is an error to report.
+        // A link that cannot be followed now is reported by the scanner as
+        // a broken or unavailable link, not as an unreadable cartridge.
+        Err(_) if crate::scan_links::runs_through_link(path) => return Ok(None),
+        Err(refusal) => {
+            use crate::safe_read::SafeReadRefusal as Refusal;
+            return match refusal {
+                Refusal::Unreadable(detail)
+                | Refusal::OpenFailed(detail)
+                | Refusal::UnresolvableTarget(detail) => Err(std::io::Error::other(detail)),
+                Refusal::ChangedWhileOpening => Err(std::io::Error::other(
+                    "the file changed while it was being opened",
+                )),
+                _ => Ok(None),
+            };
+        }
+    };
     if safe.len() > limit {
         return Ok(None);
     }

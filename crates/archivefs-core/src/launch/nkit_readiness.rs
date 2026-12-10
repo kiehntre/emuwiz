@@ -12,6 +12,17 @@ pub fn check_raw_nkit_launch(platform: &str, path: &Path) -> Result<(), String> 
     if !matches!(platform, "GameCube" | "Wii") {
         return Ok(());
     }
+    // A row reached through a library link is probed at the real file the
+    // shared link gate resolves it to; a link that cannot be used is refused.
+    let real;
+    let path = match crate::launch::linked_content::linked_real_file(path) {
+        Some(Ok(resolved)) => {
+            real = resolved;
+            real.as_path()
+        }
+        Some(Err(detail)) => return Err(detail),
+        None => path,
+    };
     match probe_marker(path) {
         Ok(NkitMarkerProbe::RawMarker(true)) => Err(NKIT_LAUNCH_REFUSAL.into()),
         Ok(NkitMarkerProbe::RawMarker(false)) => Ok(()),
@@ -27,6 +38,14 @@ pub fn check_raw_nkit_launch(platform: &str, path: &Path) -> Result<(), String> 
 /// Post-inspection composition seam, outside the pure launch planner. Each
 /// candidate's own selected path is checked; native and libretro stay aligned.
 pub fn inspect_and_apply(plan: &mut LaunchPlan) {
+    apply_with(plan, check_raw_nkit_launch);
+}
+
+/// [`inspect_and_apply`] with the disc's answer supplied by `check` (the
+/// platform, then the candidate's path): for a caller that must not read
+/// the disc itself, and holds the answer of [`check_raw_nkit_launch`]
+/// against the unchanged file instead.
+pub fn apply_with(plan: &mut LaunchPlan, mut check: impl FnMut(&str, &Path) -> Result<(), String>) {
     let Some(platform) = plan
         .platform_id
         .as_deref()
@@ -38,7 +57,7 @@ pub fn inspect_and_apply(plan: &mut LaunchPlan) {
         let Some(path) = candidate.content.resolved_path.as_deref() else {
             continue;
         };
-        if let Err(detail) = check_raw_nkit_launch(platform, path) {
+        if let Err(detail) = check(platform, path) {
             let blocker =
                 LaunchBlocker::new(LaunchBlockerKind::DolphinContentFormatUnsupported, detail);
             if !candidate.blockers.contains(&blocker) {

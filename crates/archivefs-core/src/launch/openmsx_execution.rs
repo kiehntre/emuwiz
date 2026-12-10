@@ -69,6 +69,20 @@ fn machine_for_platform(platform: &str) -> Option<&'static str> {
     }
 }
 
+/// The game file: bound through the shared link gate when the row involves a
+/// library link (the emulator is still given the row path), otherwise the
+/// strict check. Only the game file goes through here.
+fn linked_or(
+    path: &Path,
+    strict: fn(&Path) -> Result<CapturedFileIdentity, OpenMsxLaunchPreflightError>,
+) -> Result<CapturedFileIdentity, OpenMsxLaunchPreflightError> {
+    match crate::launch::linked_content::linked_file_identity(path) {
+        Some(linked) => linked
+            .map_err(|detail| error(OpenMsxLaunchPreflightErrorKind::ContentIsSymlink, detail)),
+        None => strict(path),
+    }
+}
+
 fn capture_content(path: &Path) -> Result<CapturedFileIdentity, OpenMsxLaunchPreflightError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| {
         error(
@@ -160,7 +174,7 @@ pub fn preflight_openmsx_launch(
             "content is an archive or mount-input path, not direct content",
         ));
     }
-    if capture_content(&request.selected_content_path)? != request.content_identity {
+    if linked_or(&request.selected_content_path, capture_content)? != request.content_identity {
         return Err(error(
             OpenMsxLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "selected content changed since authorization",
@@ -218,7 +232,7 @@ pub fn preflight_openmsx_launch(
             "openMSX executable changed since authorization",
         ));
     }
-    if capture_content(&request.selected_content_path)? != request.content_identity {
+    if linked_or(&request.selected_content_path, capture_content)? != request.content_identity {
         return Err(error(
             OpenMsxLaunchPreflightErrorKind::ContentChangedBeforeSpawn,
             "selected content changed immediately before spawn",

@@ -55,6 +55,9 @@ pub struct StateInfo {
     pub code_evidence: &'static str,
     pub game_file: Option<PathBuf>,
     pub version: Option<u32>,
+    /// The emulator version a PCSX2 state says it was made with, such as
+    /// `2.6.3`. PCSX2 refuses to load a state made by an incompatible version.
+    pub made_by: Option<String>,
 }
 
 /// RGBA, eight bits each.
@@ -97,7 +100,7 @@ fn slot_from(text: &str) -> Slot {
 }
 
 /// Opens a plain file without following a link, and bounds its size.
-pub(super) fn open_plain(path: &Path, limit: u64) -> Result<(fs::File, u64), String> {
+pub(crate) fn open_plain(path: &Path, limit: u64) -> Result<(fs::File, u64), String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -211,6 +214,7 @@ fn read_duckstation(path: &Path) -> Result<StateInfo, String> {
         product_code: disc_code(&header.serial),
         code_evidence: "written by DuckStation inside the save state",
         game_file,
+        made_by: None,
         version: Some(header.version),
     })
 }
@@ -318,8 +322,55 @@ fn pcsx2_archive(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
     Ok(archive)
 }
 
+/// The version record is 4 bytes of save format, then the emulator version as
+/// a NUL-ended text. PCSX2 writes it zstd-compressed (a method the zip reader
+/// here does not decode), so the stored bytes are read raw and decoded with the
+/// bounded decoder used elsewhere in this file. Anything unexpected is `None`.
+fn pcsx2_made_by(archive: &mut zip::ZipArchive<fs::File>) -> Option<String> {
+    const MAX_RECORD: u64 = 4096;
+    let index = archive.index_for_name(PCSX2_VERSION_MEMBER)?;
+    let member = archive.by_index_raw(index).ok()?;
+    if member.compressed_size() > MAX_RECORD || member.size() > MAX_RECORD {
+        return None;
+    }
+    let method = member.compression();
+    let mut stored = Vec::new();
+    member.take(MAX_RECORD + 1).read_to_end(&mut stored).ok()?;
+    let record = match method {
+        zip::CompressionMethod::Stored => stored,
+        // `ZSTD` is `Unsupported(93)` or a named variant depending on which
+        // features the build unified, so the constant is compared, not a pattern.
+        method if method == zip::CompressionMethod::ZSTD => {
+            let mut record = Vec::new();
+            ruzstd::decoding::StreamingDecoder::new(&stored[..])
+                .ok()?
+                .take(MAX_RECORD + 1)
+                .read_to_end(&mut record)
+                .ok()?;
+            record
+        }
+        _ => return None,
+    };
+    parse_pcsx2_made_by(&record)
+}
+
+fn parse_pcsx2_made_by(record: &[u8]) -> Option<String> {
+    let text = record.get(4..)?;
+    let text = &text[..text.iter().position(|byte| *byte == 0)?];
+    let text = std::str::from_utf8(text).ok()?;
+    let version = text.strip_prefix('v').unwrap_or(text);
+    let plausible = !version.is_empty()
+        && version.len() <= 32
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'));
+    plausible.then(|| version.to_string())
+}
+
 fn read_pcsx2(path: &Path) -> Result<StateInfo, String> {
-    pcsx2_archive(path)?;
+    let mut archive = pcsx2_archive(path)?;
+    let made_by = pcsx2_made_by(&mut archive);
     let (product_code, slot) = pcsx2_name(&file_name(path));
     Ok(StateInfo {
         slot,
@@ -327,6 +378,7 @@ fn read_pcsx2(path: &Path) -> Result<StateInfo, String> {
         product_code,
         code_evidence: "written by PCSX2 in the save state's file name",
         game_file: None,
+        made_by,
         version: None,
     })
 }

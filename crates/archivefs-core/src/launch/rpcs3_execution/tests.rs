@@ -265,6 +265,7 @@ fn build_ready_fixture(
         expected_ps3_title_id: PS3_TITLE_ID.to_string(),
         profile_id,
         expected_executable: executable,
+        offered_content: None,
     };
     ReadyFixture {
         fixture,
@@ -329,15 +330,145 @@ fn iso_replaced_by_a_directory_is_rejected() {
     );
 }
 
+// --- games reached through a library link ------------------------------------------------------
+
+/// Every file below `root`, with its bytes: proves a launch wrote nothing
+/// into the real game's folder.
+fn tree_snapshot(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(path);
+            } else {
+                found.push((path.clone(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 #[test]
-fn iso_symlink_content_is_rejected() {
-    let ready = build_ready_iso_fixture("symlink-content");
-    let link = ready.fixture.path("games/link.iso");
-    symlink(&ready.request.selected_content_path, &link).unwrap();
+fn a_linked_iso_launches_from_its_real_file_with_the_same_save_identity() {
+    let ready = build_ready_iso_fixture("linked-iso");
+    let real = ready.request.selected_content_path.clone();
+    let unlinked = preflight(&ready).expect("the unlinked game launches");
+    let before = tree_snapshot(real.parent().unwrap());
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.iso");
+    symlink(&real, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link;
+    let linked = preflight_rpcs3_launch(&request, &ready.roots).expect("the linked game launches");
+    // RPCS3 keeps saves under its own profile by TITLE_ID; the profile, the
+    // title and the game path it is given are the unlinked game's.
+    assert_eq!(linked, unlinked);
+    assert_eq!(linked.arguments, vec![real.clone().into_os_string()]);
+    assert_eq!(tree_snapshot(real.parent().unwrap()), before);
+}
+
+#[test]
+fn a_game_folder_below_a_linked_system_folder_launches_like_the_unlinked_game() {
+    // The owner's layout: one link at the system folder, the extracted game
+    // (with dots in its name) a real folder below it.
+    let ready = build_ready_fixture("linked-system-folder", |fixture| {
+        let content = fixture.path("real/ps3/Game Name (USA) (v02.00)");
+        ps3_folder(&content, PS3_TITLE_ID, true);
+        content
+    });
+    let real = ready.request.selected_content_path.clone();
+    let unlinked = preflight(&ready).expect("the unlinked game launches");
+    let before = tree_snapshot(&real);
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    symlink(
+        ready.fixture.path("real/ps3"),
+        ready.fixture.path("library/ps3"),
+    )
+    .unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = ready.fixture.path("library/ps3/Game Name (USA) (v02.00)");
+    let linked = preflight_rpcs3_launch(&request, &ready.roots).expect("the linked game launches");
+    assert_eq!(linked, unlinked);
+    assert_eq!(linked.arguments, vec![real.clone().into_os_string()]);
+    assert_eq!(linked.selection.verified_ps3_title_id, PS3_TITLE_ID);
+    assert_eq!(tree_snapshot(&real), before);
+}
+
+#[test]
+fn a_linked_game_folder_launches_from_its_real_folder() {
+    let ready = build_ready_folder_fixture("linked-game-folder");
+    let real = ready.request.selected_content_path.clone();
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/BLUS30000");
+    symlink(&real, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link;
+    let command = preflight_rpcs3_launch(&request, &ready.roots).expect("the linked game launches");
+    assert_eq!(command.arguments, vec![real.into_os_string()]);
+}
+
+#[test]
+fn a_broken_link_is_refused_with_its_cause() {
+    let ready = build_ready_iso_fixture("broken-link");
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/link.iso");
+    symlink(ready.fixture.path("gone/game.iso"), &link).unwrap();
     let mut request = ready.request.clone();
     request.selected_content_path = link;
     let error = preflight_rpcs3_launch(&request, &ready.roots).unwrap_err();
     assert_eq!(error.kind, Rpcs3LaunchPreflightErrorKind::ContentIsSymlink);
+    assert!(error.detail.contains("not there"), "{}", error.detail);
+}
+
+#[test]
+fn a_link_retargeted_to_a_look_alike_game_after_the_offer_is_refused() {
+    let ready = build_ready_folder_fixture("link-look-alike");
+    let copy = ready.fixture.path("copy/BLUS30000");
+    ps3_folder(&copy, PS3_TITLE_ID, true);
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/BLUS30000");
+    symlink(&ready.request.selected_content_path, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link.clone();
+    request.offered_content =
+        Some(crate::launch::linked_content::resolve_launch_content(&link).unwrap());
+    preflight_rpcs3_launch(&request, &ready.roots).expect("offered while the link is right");
+    fs::remove_file(&link).unwrap();
+    symlink(&copy, &link).unwrap();
+    let error = preflight_rpcs3_launch(&request, &ready.roots).unwrap_err();
+    assert_eq!(
+        error.kind,
+        Rpcs3LaunchPreflightErrorKind::ContentChangedBeforeSpawn
+    );
+}
+
+#[test]
+fn a_link_that_now_leads_to_another_game_is_refused() {
+    let ready = build_ready_folder_fixture("link-retargeted");
+    let other = ready.fixture.path("games/BLES99999");
+    ps3_folder(&other, "BLES99999", true);
+    fs::create_dir_all(ready.fixture.path("library")).unwrap();
+    let link = ready.fixture.path("library/BLUS30000");
+    symlink(&ready.request.selected_content_path, &link).unwrap();
+    let mut request = ready.request.clone();
+    request.selected_content_path = link.clone();
+    preflight_rpcs3_launch(&request, &ready.roots).expect("offered while the link is right");
+    fs::remove_file(&link).unwrap();
+    symlink(&other, &link).unwrap();
+    let error = preflight_rpcs3_launch(&request, &ready.roots).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            Rpcs3LaunchPreflightErrorKind::IdentityMismatch
+                | Rpcs3LaunchPreflightErrorKind::Ps3TitleIdMismatch
+        ),
+        "{:?}: {}",
+        error.kind,
+        error.detail
+    );
 }
 
 #[test]

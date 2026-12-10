@@ -38,6 +38,13 @@ int main(int argc,char **argv){
         FILE*f=fopen(argv[3],"rb");unsigned char b[8192];
         if(f){if(strcmp(mode,"historical")){fread(b,1,20,f);rewind(f);}if(strcmp(mode,"probe-only")){fread(b,1,sizeof b,f);fread(b,1,1,f);}fclose(f);}
     }
+    if(!strcmp(mode,"settings-rewritten")||!strcmp(mode,"settings-replaced")){
+        char other[4096];snprintf(other,sizeof other,"%s.new",argv[4]);
+        bool replace=!strcmp(mode,"settings-replaced");
+        FILE*w=fopen(replace?other:argv[4],"wb");if(!w)return 11;fputs("test=true\nfilled=in\n",w);if(fclose(w))return 11;
+        if(replace&&rename(other,argv[4]))return 11;
+        FILE*r=fopen(argv[4],"rb");if(!r)return 11;fgetc(r);fclose(r);
+    }
     if(!strcmp(mode,"state"))state(ram,n);
     if(!strcmp(mode,"mixed"))load(&g);
     pthread_t thread;

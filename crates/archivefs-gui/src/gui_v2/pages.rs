@@ -379,6 +379,7 @@ impl App {
                 // beside the summary in a wide window. In a narrow one they
                 // would wrap the bar to three rows and crush the page, and the
                 // same job is on Activity (View Activity).
+                let mut job_card_shown = false;
                 if ui.available_width() >= 560.0
                     && let Some(job) = self
                         .activity
@@ -386,10 +387,14 @@ impl App {
                         .values()
                         .rev()
                         .find(|job| job.phase == Phase::Running)
-                    && super::job_card::show_inline(ui, job).cancel
                 {
-                    job.request_cancel();
+                    job_card_shown = true;
+                    if super::job_card::show_inline(ui, job).cancel {
+                        job.request_cancel();
+                    }
                 }
+                // Pause for a running scan; a paused scan's line and Resume.
+                self.show_scan_pause(ui, job_card_shown);
                 let failed = self.activity.failed();
                 if failed > 0
                     && ui
@@ -437,19 +442,19 @@ impl App {
                 .resizable(false)
                 .frame(super::simple_shell::sidebar_frame(metrics.rail))
                 .show(context, |ui| {
-                    chosen = super::simple_shell::show_sidebar(
+                    chosen = super::nav_groups::show_grouped_sidebar(
                         ui,
                         &self.router.current,
                         mascot.as_ref(),
                         self.simple.all_tools_open(),
                         metrics.rail,
+                        &mut self.simple.nav,
                     );
                 });
             self.app_chrome(context);
-            match chosen.map(|destination| destination.route()) {
-                Some(Some(route)) => self.go(route),
-                // Tools: the All Tools browser over the current location.
-                Some(None) => self.open_all_tools(),
+            match chosen {
+                Some(super::nav_groups::NavChoice::Open(route)) => self.go(route),
+                Some(super::nav_groups::NavChoice::OpenTools) => self.open_all_tools(),
                 None => {}
             }
         } else {
@@ -627,6 +632,10 @@ impl App {
                 if blue && scrolling_intro && self.library_failure.is_some() && !self.loaded {
                     self.page_header(ui);
                 }
+                if self.library_failure.is_none() && self.library_repair.takes_over_failure() {
+                    // A finished repair reports above the page it gave back.
+                    self.show_library_repair(ui);
+                }
                 if self.show_library_failure(ui) {
                     return;
                 }
@@ -672,9 +681,11 @@ impl App {
                     // strip follows the page rather than preceding it.
                     // Organisation's one primary action must not sit under a
                     // multi-line strip on a short window; the strip follows it.
+                    // Museum's title cards need that height for their buttons.
                     let guidance_last =
                         matches!(route, Route::Section(Section::Settings | Section::Build))
-                            || (matches!(route, Route::Game(_)) && short_window(ui.ctx()));
+                            || (matches!(route, Route::Game(_) | Route::Section(Section::Museum))
+                                && short_window(ui.ctx()));
                     if !guidance_last && let Some(guidance) = pinned_guidance.clone() {
                         super::guidance::show(ui, &mut self.guidance, guidance);
                         ui.add_space(theme::SPACE_SM);
@@ -700,7 +711,9 @@ impl App {
                             let route = self
                                 .native_workflows
                                 .get_or_insert_with(|| {
-                                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                                    Box::new(super::native_workflows::NativeWorkflows::new(
+                                        ui.ctx().clone(),
+                                    ))
                                 })
                                 .tosec_inventory
                                 .show(ui);
@@ -725,10 +738,12 @@ impl App {
                         Route::CheatFinder(game) => self.cheat_finder(ui, game),
                         Route::Section(Section::Check) => self.check_games(ui, None),
                         Route::QuickRename => self.quick_rename(ui),
+                        Route::RenameGames => self.rename_games(ui),
                         Route::PlatformCheck(platform) => self.platform_check(ui, &platform),
                         Route::GameCheck(id) => self.game_dat_check(ui, id),
                         Route::LibraryFiles => self.library_files_page(ui),
                         Route::FolderSystems => self.folder_systems_page(ui),
+                        Route::LibraryFolders => self.library_folders_page(ui),
                         Route::Tool(tool) => self.tool_page(ui, tool),
                         Route::Section(Section::Duplicates) => self.duplicates(ui),
                         Route::Section(Section::Storage) => self.storage_page(ui),
@@ -759,11 +774,11 @@ impl App {
                                 self.go(Route::Section(section));
                             }
                         }
+                        Route::Section(Section::EmulatorsFamily) => self.emulator_centre(ui),
+                        Route::Section(Section::CheatsMods) => self.cheats_centre(ui),
                         Route::Section(
                             section @ (Section::DatVerification
-                            | Section::CheatsMods
                             | Section::SavesStates
-                            | Section::EmulatorsFamily
                             | Section::Mame
                             | Section::ArtworkExtras
                             | Section::Conversion
@@ -823,7 +838,7 @@ impl App {
             egui::Window::new("Scan your game folders?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(context, |ui| {
                 ui.set_max_width(440.0);
                 ui.label("This reads your configured game folders and updates EmuWiz's game list. It does not rename, repair or change your original games.");
-                ui.label("Once started, this scanner must finish safely. You can keep browsing and follow it in Activity.");
+                ui.label("You can keep browsing while it runs, and pause it at any time: what it has scanned is saved.");
                 if primary(ui, "Scan configured folders") { self.confirm_scan = false; self.load(true); }
                 if ui.button("Cancel — keep browsing").clicked() { self.confirm_scan = false; }
             });
@@ -881,8 +896,10 @@ impl App {
             Route::PlatformCheck(_) | Route::GameCheck(_) | Route::FolderSystems => {
                 GuidancePage::CheckGames
             }
+            Route::LibraryFolders => GuidancePage::Sources,
             Route::LibraryFiles => GuidancePage::ProblemsRepair,
             Route::Section(Section::Dat) | Route::QuickRename => GuidancePage::DatManagement,
+            Route::RenameGames => return None,
             Route::Section(Section::Firmware) => GuidancePage::BiosFirmware,
             Route::Section(Section::Emulators) => GuidancePage::EmulatorSetup,
             Route::CheatFinder(_) => GuidancePage::CheatFinder,
@@ -1142,7 +1159,8 @@ impl App {
             // Library: selecting a card adds the trail, which used to push
             // the chips and cards down under the pointer. Keep the row's
             // height reserved so the layout is identical either way.
-            if matches!(route, Route::BrowsePlay) {
+            if matches!(route, Route::BrowsePlay) && !super::browse_play::library_compact(ui.ctx())
+            {
                 ui.horizontal(|ui| {
                     ui.label(" ");
                 });
@@ -1211,7 +1229,8 @@ impl App {
             if ui
                 .add_enabled(
                     scale > super::simple_shell::UI_SCALE_MIN,
-                    egui::Button::new("Smaller"),
+                    egui::Button::new("Smaller")
+                        .min_size(egui::vec2(120.0, crate::ui::page_kit::TARGET)),
                 )
                 .clicked()
             {
@@ -1220,14 +1239,18 @@ impl App {
             if ui
                 .add_enabled(
                     scale < super::simple_shell::UI_SCALE_MAX,
-                    egui::Button::new("Larger"),
+                    egui::Button::new("Larger")
+                        .min_size(egui::vec2(120.0, crate::ui::page_kit::TARGET)),
                 )
                 .clicked()
             {
                 scale += step;
             }
             if ui
-                .button("Reset size")
+                .add(
+                    egui::Button::new("Reset size")
+                        .min_size(egui::vec2(120.0, crate::ui::page_kit::TARGET)),
+                )
                 .on_hover_text("Ctrl+Plus, Ctrl+Minus and Ctrl+0 change this same saved size.")
                 .clicked()
             {
@@ -1238,25 +1261,6 @@ impl App {
                 self.preferences_dirty = Some(std::time::Instant::now());
             }
         });
-    }
-
-    /// Settings controls for the interface size and the Classic fallback view.
-    fn simple_shell_settings(&mut self, ui: &mut egui::Ui) {
-        // First, so recovery from a too-large size is the first thing reached.
-        ui.label(theme::card_title(format!(
-            "Text and interface size: {}%",
-            (self.simple.ui_scale * 100.0).round() as u32
-        )));
-        self.interface_scale_controls(ui);
-        ui.label(theme::card_title("Classic view"));
-        ui.label("EmuWiz Blue is the standard view. The Classic view keeps the previous layout and colours while the move to Blue is finished. It changes how EmuWiz looks, not what it does.");
-        let mut classic = !self.simple.enabled;
-        if ui.checkbox(&mut classic, "Use the Classic view").changed() {
-            self.simple.enabled = !classic;
-            self.simple.all_tools = false;
-            self.preferences_dirty = Some(std::time::Instant::now());
-        }
-        ui.separator();
     }
 
     fn page_intro(&mut self, ui: &mut egui::Ui) {
@@ -1305,6 +1309,19 @@ impl App {
         {
             return;
         }
+        // Save Centre and Rename Games paint their own header (page kit), so
+        // the generic title and tip would only repeat it.
+        if self.simple.simple_navigation()
+            && matches!(
+                self.router.current,
+                Route::Section(Section::Saves)
+                    | Route::Tool(super::routes::ToolPage::MemoryCards)
+                    | Route::Tool(super::routes::ToolPage::SaveEditor)
+                    | Route::RenameGames
+            )
+        {
+            return;
+        }
         if self.simple.simple_navigation()
             && self.router.current == Route::Section(Section::OrganisationFamily)
         {
@@ -1318,6 +1335,20 @@ impl App {
         if matches!(self.router.current, Route::Game(_))
             && self.simple.simple_navigation()
             && short_window(ui.ctx())
+        {
+            return;
+        }
+        // Cheats Centre draws its own page-kit header; the old "Cheats & Mods"
+        // family title stays for the jump-to list and search.
+        if self.router.current == Route::Section(Section::CheatsMods) {
+            return;
+        }
+        // These pages draw their own page-kit header with the sidebar name.
+        if matches!(
+            self.router.current,
+            Route::FolderSystems | Route::LibraryFolders
+        ) || (self.router.current == Route::Section(Section::Check)
+            && self.check_platform.is_none())
         {
             return;
         }
@@ -1337,17 +1368,36 @@ impl App {
                 .map(|game| game.title.as_str())
                 .unwrap_or("Game no longer listed"),
             Route::Tool(tool) => tool.title(),
+            route if super::routes::sidebar_name(route).is_some() => {
+                super::routes::sidebar_name(route).unwrap_or_default()
+            }
             _ => family
                 .filter(|family| family_home(*family).section() == self.router.current.section())
                 .map(FeatureFamily::label)
                 .unwrap_or_else(|| self.router.current.section().title()),
         };
-        ui.heading(title);
+        if matches!(self.router.current, Route::BrowsePlay) && self.simple.simple_navigation() {
+            // The Library's quick actions sit on the title row: no extra height.
+            let mut chosen = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(title);
+                ui.add_space(16.0);
+                chosen = super::quick_actions::title_row_actions(ui);
+            });
+            if let Some(target) = chosen {
+                self.quick_target(target);
+            }
+        } else {
+            ui.heading(title);
+        }
         if matches!(
             self.router.current,
             Route::BrowsePlay | Route::BrowsePlayGame(_)
         ) {
-            ui.label("Find a game, check that it is ready, then play.");
+            // A compact window keeps its height for the covers.
+            if !super::browse_play::library_compact(ui.ctx()) {
+                ui.label("Find a game, check that it is ready, then play.");
+            }
         } else if let Route::Tool(tool) = &self.router.current {
             ui.label(tool.purpose());
         } else if matches!(self.router.current, Route::GameCheck(_)) {
@@ -1375,7 +1425,9 @@ impl App {
         };
         if family == FeatureFamily::SourcesProviders {
             let workflows = self.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             if let Some(route) = workflows.show_sources_providers_overview(ui) {
                 self.go(route);
@@ -1476,7 +1528,9 @@ impl App {
             let id = game.archive.id;
             let path = &game.archive.absolute_path;
             let workflows = self.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             workflows.note_catalogue_row(&game.archive);
             workflows.note_verified_system(game, game.dat_exact.is_some());
@@ -1629,6 +1683,14 @@ impl App {
             changed |= ui
                 .checkbox(&mut self.filter.show_missing, "Show missing games")
                 .changed();
+            if !self.library.installed.is_empty() || self.filter.installed_only {
+                changed |= ui
+                    .checkbox(
+                        &mut self.filter.installed_only,
+                        super::browse_play::INSTALLED_FILTER,
+                    )
+                    .changed();
+            }
             if ui.checkbox(&mut attention, "Needs attention").changed() {
                 self.filter.readiness = if attention {
                     super::library::ReadinessFilter::NeedsAttention
@@ -1679,6 +1741,9 @@ impl App {
                 .clicked()
             {
                 self.go(Route::Section(Section::Sources));
+            }
+            if self.filter.platform == "PS3" && ui.button("Games installed in RPCS3").clicked() {
+                self.go(Route::Tool(super::routes::ToolPage::Rpcs3Installed));
             }
         }
         ui.collapsing("Advanced details", |ui| {
@@ -2036,9 +2101,14 @@ impl App {
             / columns as f32)
             .max(160.0);
         let rows = games.len().div_ceil(columns);
+        // The grid has whatever height the page above it leaves. A card that
+        // is taller than that hides its Details and Play buttons below the
+        // grid's edge, so the cover is sized to keep a whole card in view.
+        let cover_height = super::museum_card::cover_height(ui, ui.available_height());
+        let row_height = cover_height + super::museum_card::height_around_cover(ui);
         egui::ScrollArea::vertical()
             .id_salt(("v2_museum_titles", &selected_platform))
-            .show_rows(ui, 300.0, rows, |ui, visible| {
+            .show_rows(ui, row_height, rows, |ui, visible| {
                 for row in visible {
                     ui.horizontal(|ui| {
                         for column in 0..columns {
@@ -2049,37 +2119,35 @@ impl App {
                                 continue;
                             };
                             ui.push_id(("museum-game", game.archive.id), |ui| {
-                                egui::Frame::group(ui.style()).show(ui, |ui| {
-                                    ui.set_width(card_width);
-                                    self.picture(
-                                        ui,
-                                        game,
-                                        Kind::Cover,
-                                        egui::vec2(card_width, 180.0),
-                                    );
-                                    ui.strong(&game.title);
-                                    let status = game.status();
-                                    let short_status =
-                                        if status.starts_with("Platform recognised ·") {
-                                            "Platform recognised"
-                                        } else {
-                                            status
-                                        };
-                                    ui.label(short_status).on_hover_text(status);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("Details").clicked() {
-                                            self.go(Route::Game(game.archive.id));
-                                        }
-                                        if !game.is_preservation_only()
-                                            && ui.button("Play").clicked()
-                                        {
-                                            self.go(Route::Task {
-                                                section: Section::Launch,
-                                                game: game.archive.id,
-                                            });
-                                        }
-                                    });
-                                });
+                                let status = game.status();
+                                let click = super::museum_card::show(
+                                    ui,
+                                    card_width,
+                                    &game.title,
+                                    status,
+                                    !game.no_file_launch(),
+                                    cover_height < super::museum_card::COVER_HEIGHT,
+                                    |ui| {
+                                        self.picture(
+                                            ui,
+                                            game,
+                                            Kind::Cover,
+                                            egui::vec2(card_width, cover_height),
+                                        );
+                                    },
+                                );
+                                match click {
+                                    Some(super::museum_card::Click::Details) => {
+                                        self.go(Route::Game(game.archive.id));
+                                    }
+                                    Some(super::museum_card::Click::Play) => {
+                                        self.go(Route::Task {
+                                            section: Section::Launch,
+                                            game: game.archive.id,
+                                        });
+                                    }
+                                    None => {}
+                                }
                             });
                             if column + 1 < columns {
                                 ui.add_space(16.0);
@@ -2112,9 +2180,11 @@ impl App {
             self.open_folder_systems(None);
             return;
         }
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         if let Some(route) = workflows.show_platform_check(ui, &mut self.activity, platform) {
             self.go(route);
         }
@@ -2139,7 +2209,9 @@ impl App {
                 platform,
             }) => {
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(
+                        ui.ctx().clone(),
+                    ))
                 });
                 // Offered only after this game's Verified check (see
                 // `game_dat_check::assignable_after`); saved through the
@@ -2173,53 +2245,15 @@ impl App {
                 });
             });
         }
-        // Read-only journey: renaming lives in DAT Management and All Tools,
-        // not beside a promise that nothing is renamed here.
-        ui.label("Read-only verification. Your original game files are never renamed, moved or deleted here. Verification is optional; you do not need it to play.");
         if self.check_platform.is_none() {
+            self.identify_games_header(ui);
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
             self.saved_recheck.show(ui);
-            ui.label(theme::card_title("Choose a platform"));
-            // Arcade readiness is read from the saved DAT registry, the same
-            // way the platform Check page decides whether it can verify
-            // arcade sets. It used to be asserted for every Arcade row
-            // whether or not any MAME catalogue existed.
-            let has_arcade = self
-                .library
-                .platforms
-                .iter()
-                .any(|(platform, _)| platform.eq_ignore_ascii_case("Arcade"));
-            let arcade_ready = has_arcade && {
-                let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
-                });
-                let _ = workflows.app.ensure_dat_sources_page_loaded();
-                workflows.app.arcade_verification_data_ready()
-            };
-            for (platform, count) in self.library.platforms.clone() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(theme::card_title(&platform));
-                    ui.label(format!("{count} games"));
-                    if platform.eq_ignore_ascii_case("Arcade") {
-                        if arcade_ready {
-                            ui.label("MAME Arcade verification data ready");
-                        } else {
-                            ui.label(
-                                "MAME Arcade verification data not set up yet — add and validate a MAME catalogue in DAT Management first",
-                            );
-                        }
-                    }
-                    if primary(ui, &format!("Check {platform}")) {
-                        self.check_platform(platform.clone());
-                    }
-                });
-            }
-            if self.library.platforms.is_empty() {
-                ui.label("Add a game folder first, then return here to choose a platform.");
-            }
+            self.identify_read_only_note(ui);
+            ui.add_space(8.0);
+            self.identify_system_cards(ui);
             return;
         }
         let platform = self.check_platform.clone().unwrap_or_default();
@@ -2319,88 +2353,6 @@ impl App {
 
     fn duplicates(&mut self, ui: &mut egui::Ui) {
         self.duplicates_page(ui);
-    }
-
-    pub(super) fn duplicates_hero(&mut self, ui: &mut egui::Ui) {
-        let wide = ui.available_width() >= 620.0;
-        egui::Frame::new()
-            .fill(theme::card_fill(ui))
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                theme::PRIMARY_ACTION.gamma_multiply(0.45),
-            ))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let mascot_side = if wide { 78.0 } else { 58.0 };
-                    let (mascot_rect, _) = ui.allocate_exact_size(
-                        egui::vec2(mascot_side, mascot_side),
-                        egui::Sense::hover(),
-                    );
-                    if let Some(texture) = self.imagery.mascot(ui.ctx()) {
-                        ui.painter().image(
-                            texture.id(),
-                            mascot_rect,
-                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    ui.add_space(theme::SPACE_MD);
-                    ui.vertical(|ui| {
-                        // The page title is already in the page header.
-                        ui.label(
-                            RichText::new(
-                                "Mr Wiz checks the copy in the mirror before anything moves.",
-                            )
-                            .color(theme::muted(ui)),
-                        );
-                    });
-                    if wide {
-                        ui.add_space(theme::SPACE_LG);
-                        let (motif, _) =
-                            ui.allocate_exact_size(egui::vec2(126.0, 66.0), egui::Sense::hover());
-                        let painter = ui.painter();
-                        let left = egui::Rect::from_min_size(
-                            motif.left_top() + egui::vec2(2.0, 11.0),
-                            egui::vec2(48.0, 44.0),
-                        );
-                        let right = egui::Rect::from_min_size(
-                            motif.left_top() + egui::vec2(70.0, 11.0),
-                            egui::vec2(48.0, 44.0),
-                        );
-                        painter.rect_filled(left, 6.0, theme::deep_fill(ui));
-                        painter.rect_stroke(
-                            left,
-                            6.0,
-                            egui::Stroke::new(2.0_f32, theme::PRIMARY_ACTION),
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.rect_filled(right, 6.0, theme::deep_fill(ui));
-                        painter.rect_stroke(
-                            right,
-                            6.0,
-                            egui::Stroke::new(2.0_f32, theme::accent(ui)),
-                            egui::StrokeKind::Inside,
-                        );
-                        painter.line_segment(
-                            [left.center(), right.center()],
-                            egui::Stroke::new(1.5_f32, theme::SECONDARY_TEXT),
-                        );
-                        painter.circle_filled(
-                            left.center(),
-                            8.0,
-                            theme::PRIMARY_ACTION.gamma_multiply(0.7),
-                        );
-                        painter.circle_filled(
-                            right.center(),
-                            8.0,
-                            theme::accent(ui).gamma_multiply(0.7),
-                        );
-                    }
-                });
-            });
-        ui.add_space(theme::SPACE_SM);
     }
 
     pub(super) fn duplicate_narrow_empty_state(&mut self, ui: &mut egui::Ui) -> bool {
@@ -2818,6 +2770,13 @@ impl App {
             }
             return;
         };
+        // An installed game has its own details: nothing below (the file
+        // checks, readiness, identity and advanced panels) may read, hash or
+        // offer a change to an installation.
+        if game.is_installed_game() {
+            self.installed_game_detail(ui, game);
+            return;
+        }
         self.imagery.note_opened(id);
         let latest_verification = self
             .verification
@@ -2903,6 +2862,8 @@ impl App {
                                 self.show_arcade_input_details(ui, game);
                                 self.classic_trainers.show(ui, game);
                                 self.detail_cheats(ui, game);
+                                self.detail_cheats_link(ui, game);
+                                self.detail_investigate_link(ui, game);
                             });
                             super::game_detail_blue::information_card(ui, game, self.artwork.index.as_deref());
                             self.detail_pbp_export(ui, game);
@@ -2978,6 +2939,7 @@ impl App {
             self.detail_pbp_export(ui, game);
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
+            self.detail_cheats_link(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
@@ -3110,7 +3072,9 @@ impl App {
         let identity_label = self.detail_identity_wording(game).map(|w| w.label);
         let readiness_route = {
             let workflows = self.native_workflows.get_or_insert_with(|| {
-                super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
             });
             workflows.note_catalogue_row(&game.archive);
             workflows.note_verified_system(game, identity_verified);
@@ -3158,7 +3122,7 @@ impl App {
     /// itself runs once on the Game recovery page's worker thread.
     /// Stage B: the person's own cheats for this game, beside the other
     /// game add-ons (after the facts, so Play and the facts come first).
-    fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
+    pub(super) fn detail_cheats(&mut self, ui: &mut egui::Ui, game: &Game) {
         let id = game.archive.id;
         match self.game_cheats.show(ui, &game.archive.absolute_path) {
             Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
@@ -3175,6 +3139,14 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Shortcut to the Cheats Centre with this game already picked.
+    fn detail_cheats_link(&mut self, ui: &mut egui::Ui, game: &Game) {
+        if ui.button("Open Cheats Centre").clicked() {
+            self.cheats_centre.pick(game.archive.id);
+            self.go(Route::Section(Section::CheatsMods));
         }
     }
 
@@ -3686,7 +3658,13 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if let Some(id) = game_id.filter(|id| self.mods.finder_offer_needed(*id, now)) {
+        let platform_of = |id: i64| self.library.game(id).map(|g| g.platform.clone());
+        if let Some(id) = game_id.filter(|id| {
+            self.mods.finder_offer_needed(*id, now)
+                && !platform_of(*id).is_some_and(|platform| {
+                    self.mods.offer_finder_on_standalone(*id, &platform, now)
+                })
+        }) {
             // Read only, no process: does the launched core match a finder
             // profile? The launch request is looked up here (in memory);
             // the file checks run on their own thread. An answer is kept for
@@ -3716,9 +3694,11 @@ impl App {
             }
         }
         let selected = game_id.and_then(|id| self.library.game(id));
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         let destination = crate::gui_v2::mods::show_mods_page(
             ui,
             &mut self.mods,
@@ -3779,9 +3759,11 @@ impl App {
         self.nkit_guidance(ui, &game, true);
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.note_catalogue_row(&game.archive);
         workflows.note_verified_system(&game, game.dat_exact.is_some());
         let route = workflows.show_launch(
@@ -3802,17 +3784,21 @@ impl App {
 
     fn emulator_setup(&mut self, ui: &mut egui::Ui) {
         let environment = self.environment.clone();
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         // The shared page owns wheel input and keyboard focus reveal.
         workflows.show_setup(ui, environment.as_ref());
     }
 
     fn firmware(&mut self, ui: &mut egui::Ui) {
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         let readiness = &mut workflows.app.emulator_readiness;
         readiness
             .bios_projection_page
@@ -3837,9 +3823,11 @@ impl App {
     }
 
     fn sources(&mut self, ui: &mut egui::Ui) {
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         if let Some(route) = workflows.show_sources(ui, &mut self.activity) {
             self.go(route);
         }
@@ -3877,7 +3865,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label("Need to rename verified files to their trusted DAT names?");
             if ui.button("Quick Rename").clicked() {
-                self.go(Route::QuickRename);
+                self.go(Route::RenameGames);
             }
             if ui.button("Check Games").clicked() {
                 if self.review.dat_context.is_some() {
@@ -3894,9 +3882,11 @@ impl App {
                 self.go(Route::Section(Section::History));
             }
         });
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         if let Some(route) = workflows.show_dat_sources(ui, &mut self.activity) {
             self.go(route);
         }
@@ -4043,7 +4033,7 @@ impl App {
                 ui.label(&game.platform);
                 ui.label("Artwork and documents shown here use the selected game's existing identity and association evidence.");
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
                 });
                 workflows.revalidate_retroarch(ui.ctx());
                 let retroarch_scope = workflows.retroarch_bezel_scope();
@@ -4131,7 +4121,7 @@ impl App {
                     }
                 });
                 let workflows = self.native_workflows.get_or_insert_with(|| {
-                    super::native_workflows::NativeWorkflows::new(ui.ctx().clone())
+                    Box::new(super::native_workflows::NativeWorkflows::new(ui.ctx().clone()))
                 });
                 metadata_changed = workflows.show_metadata_tools(
                     ui,
@@ -4267,9 +4257,11 @@ impl App {
                 )
             })
         });
-        let workflows = self
-            .native_workflows
-            .get_or_insert_with(|| super::native_workflows::NativeWorkflows::new(ui.ctx().clone()));
+        let workflows = self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                ui.ctx().clone(),
+            ))
+        });
         workflows.show_tape(ui, selected);
     }
 
@@ -4339,84 +4331,172 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui) {
-        self.simple_shell_settings(ui);
-        super::update_check::show(ui, &mut self.update_check);
-        super::shortcuts::show_help(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Your library:");
-            if crate::ui::components::action_button(
-                ui,
-                "Platform aliases",
-                crate::ui::components::ActionStyle::Secondary,
-                true,
-            )
-            .clicked()
-            {
-                self.go(Route::Tool(super::routes::ToolPage::PlatformAliases));
-            }
-            if crate::ui::components::action_button(
-                ui,
-                "Database status",
-                crate::ui::components::ActionStyle::Secondary,
-                true,
-            )
-            .clicked()
-            {
-                self.go(Route::Tool(super::routes::ToolPage::DatabaseStatus));
-            }
+        use crate::ui::page_kit;
+        let mut go = None;
+        ui.checkbox(
+            &mut self.settings_expand_all,
+            "Show every setting (open all the collapsed sections below)",
+        );
+        ui.add_space(page_kit::GAP);
+        let expand = self.settings_expand_all;
+        let collapsible_section =
+            |ui: &mut egui::Ui,
+             id: &str,
+             title: &str,
+             _default_open: bool,
+             add: &mut dyn FnMut(&mut egui::Ui)| {
+                let mut header = egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+                    .id_salt(id)
+                    .default_open(false);
+                if expand {
+                    header = header.open(Some(true));
+                }
+                header.show(ui, |ui| add(ui));
+            };
+        // Everyday choices first, each in a card of large controls; rarely
+        // needed items are collapsed below. Nothing was removed.
+        let open = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            page_kit::card_frame(ui, |ui| {
+                ui.label(egui::RichText::new(title).size(page_kit::H3).strong());
+                ui.add_space(8.0);
+                add(ui);
+            });
+            ui.add_space(page_kit::GAP);
+        };
+        open(
+            ui,
+            &format!(
+                "Text and interface size: {}%",
+                (self.simple.ui_scale * 100.0).round() as u32
+            ),
+            &mut |ui| {
+                // First, so recovery from a too-large size is the first thing reached.
+                self.interface_scale_controls(ui);
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("EmuWiz Blue is the standard view. The Classic view keeps the previous layout and colours. It changes how EmuWiz looks, not what it does.").size(page_kit::BODY));
+                let mut classic = !self.simple.enabled;
+                if ui.checkbox(&mut classic, "Use the Classic view").changed() {
+                    self.simple.enabled = !classic;
+                    self.simple.all_tools = false;
+                    self.preferences_dirty = Some(std::time::Instant::now());
+                }
+            },
+        );
+        open(ui, "About EmuWiz and updates", &mut |ui| {
+            super::update_check::show(ui, &mut self.update_check);
         });
-        self.setup_portability.render(ui);
-        self.amiga_hdf_storage.render(ui);
-        super::kept_copies::settings(self, ui);
-        ui.label("Readable text and a permanent sidebar are on by default. The library view and current location are remembered separately from the legacy interface.");
-        ui.separator();
-        ui.label(theme::card_title("Beginner guidance"));
-        ui.label("These hints explain EmuWiz terms and suggest next steps. They never remove controls or advanced routes.");
-        if ui
-            .checkbox(&mut self.beginner_hints_enabled, "Show beginner hints")
-            .changed()
-        {
-            self.preferences_dirty = Some(std::time::Instant::now());
-        }
-        ui.collapsing("What is this?", |ui| {
-            ui.label("DAT — a versioned release catalogue used as identity evidence.");
-            ui.label("BIOS / firmware — system software an emulator may require.");
-            ui.label("Provenance — where a fact came from and when it was observed.");
-            ui.label("Verified evidence comes from matching local checks; external evidence comes from a provider and cannot silently override stronger local identity.");
-            ui.label("MAME preservation keeps original set relationships; a playing library is a reviewed frontend-oriented projection.");
-        });
-        ui.label("Advanced tools remain available in the sidebar and through Advanced Details, even when hints are disabled.");
-        ui.separator();
-        ui.label(theme::card_title("Local manuals and guides"));
-        ui.label("EmuWiz checks each game's folder and these optional folders for documents. It never searches the whole filesystem.");
-        if ui.button("Add documentation root").clicked()
-            && let Some(root) = rfd::FileDialog::new().pick_folder()
-            && !self.document_preferences.roots.contains(&root)
-        {
-            self.document_preferences.roots.push(root);
-            self.document_preferences.roots.sort();
-            self.document_cache = None;
-            self.preferences_dirty = Some(std::time::Instant::now());
-        }
-        let mut remove_root = None;
-        for (index, root) in self.document_preferences.roots.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(root.display().to_string());
-                if ui.small_button("Remove").clicked() {
-                    remove_root = Some(index);
+        open(ui, "Setup and health", &mut |ui| {
+            ui.label(egui::RichText::new("Check that your emulators and the basics are ready, or review what EmuWiz needs.").size(page_kit::BODY));
+            ui.horizontal_wrapped(|ui| {
+                if page_kit::primary_button(ui, "Emulators").clicked() {
+                    go = Some(Route::Section(Section::EmulatorsFamily));
+                }
+                if page_kit::secondary_button(ui, "Setup & Doctor").clicked() {
+                    go = Some(Route::Section(Section::Setup));
+                }
+                if page_kit::secondary_button(ui, "Platform aliases").clicked() {
+                    go = Some(Route::Tool(super::routes::ToolPage::PlatformAliases));
+                }
+                if page_kit::secondary_button(ui, "Database status").clicked() {
+                    go = Some(Route::Tool(super::routes::ToolPage::DatabaseStatus));
                 }
             });
+        });
+        open(ui, "Beginner guidance", &mut |ui| {
+            ui.label(egui::RichText::new("These hints explain EmuWiz terms and suggest next steps. They never remove controls or advanced routes.").size(page_kit::BODY));
+            if ui
+                .checkbox(&mut self.beginner_hints_enabled, "Show beginner hints")
+                .changed()
+            {
+                self.preferences_dirty = Some(std::time::Instant::now());
+            }
+            ui.label("Advanced tools remain available in the sidebar and through Advanced Details, even when hints are disabled.");
+        });
+        open(ui, "Local manuals and guides", &mut |ui| {
+            ui.label(egui::RichText::new("EmuWiz checks each game's folder and these optional folders for documents. It never searches the whole filesystem.").size(page_kit::BODY));
+            if page_kit::secondary_button(ui, "Add documentation root").clicked()
+                && let Some(root) = rfd::FileDialog::new().pick_folder()
+                && !self.document_preferences.roots.contains(&root)
+            {
+                self.document_preferences.roots.push(root);
+                self.document_preferences.roots.sort();
+                self.document_cache = None;
+                self.preferences_dirty = Some(std::time::Instant::now());
+            }
+            let mut remove_root = None;
+            for (index, root) in self.document_preferences.roots.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(root.display().to_string());
+                    if ui.small_button("Remove").clicked() {
+                        remove_root = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove_root {
+                self.document_preferences.roots.remove(index);
+                self.document_cache = None;
+                self.preferences_dirty = Some(std::time::Instant::now());
+            }
+            ui.label("PDF and CBZ open in your desktop viewer. CBR is recognised but requires an installed viewer that EmuWiz cannot verify.");
+        });
+        // Rarely needed: collapsed, still one click away.
+        collapsible_section(
+            ui,
+            "settings_portability",
+            "Move your setup to another device",
+            false,
+            &mut |ui| {
+                self.setup_portability.render(ui);
+            },
+        );
+        collapsible_section(
+            ui,
+            "settings_storage",
+            "Amiga, storage and kept copies",
+            false,
+            &mut |ui| {
+                self.amiga_hdf_storage.render(ui);
+                super::kept_copies::settings(self, ui);
+            },
+        );
+        collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
+            super::play_history_settings::show(ui, &mut self.play_history);
+        });
+        collapsible_section(
+            ui,
+            "settings_ai_providers",
+            "AI Providers (for ROSETTA research)",
+            false,
+            &mut |ui| {
+                super::ai_providers::show(ui, &mut self.rosetta);
+            },
+        );
+        collapsible_section(
+            ui,
+            "settings_shortcuts",
+            "Keyboard shortcuts",
+            false,
+            &mut |ui| {
+                super::shortcuts::show_help(ui);
+            },
+        );
+        collapsible_section(
+            ui,
+            "settings_terms",
+            "What do these terms mean?",
+            false,
+            &mut |ui| {
+                ui.label("DAT — a versioned release catalogue used as identity evidence.");
+                ui.label("BIOS / firmware — system software an emulator may require.");
+                ui.label("Provenance — where a fact came from and when it was observed.");
+                ui.label("Verified evidence comes from matching local checks; external evidence comes from a provider and cannot silently override stronger local identity.");
+                ui.label("MAME preservation keeps original set relationships; a playing library is a reviewed frontend-oriented projection.");
+            },
+        );
+        ui.add_space(page_kit::GAP);
+        if page_kit::primary_button(ui, "Return Home").clicked() {
+            go = Some(Route::Home);
         }
-        if let Some(index) = remove_root {
-            self.document_preferences.roots.remove(index);
-            self.document_cache = None;
-            self.preferences_dirty = Some(std::time::Instant::now());
-        }
-        ui.label("PDF and CBZ open in your desktop viewer. CBR is recognised but requires an installed viewer that EmuWiz cannot verify.");
-        if primary(ui, "Return Home") {
-            self.go(Route::Home);
-        }
-        ui.label("Next: choose a task. All existing application settings remain available below.");
         ui.collapsing("Advanced details", |ui| {
             ui.label(format!(
                 "Library load: {} ms · {} games",
@@ -4442,6 +4522,9 @@ impl App {
                 self.legacy(Section::Settings);
             }
         });
+        if let Some(route) = go {
+            self.go(route);
+        }
     }
 }
 

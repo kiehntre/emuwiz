@@ -1,7 +1,7 @@
 //! Whether a Ready projection has a launch request that can actually be built.
 //!
 //! The projector reads the launch plan, which can say Ready for a candidate
-//! whose adapter has no Play route (Mesen, Snes9x, FBNeo, Fuse...) or whose
+//! whose adapter has no Play route (FBNeo, Fuse...) or whose
 //! request cannot be assembled (media the route does not accept). This module
 //! asks the one authority Play already uses,
 //! [`launch_readiness_page::gamer_play_action`], so no second compatibility
@@ -42,7 +42,7 @@ const WARNING_TOLERANT: [&str; 4] = ["azahar", "vita3k", "xroar", "shadps4"];
 
 /// Wording only: adapters with no request builder at all, as opposed to a
 /// builder that declined this game.
-const NO_BUILDER: [&str; 5] = ["mesen", "snes9x", "hatari", "fbneo", "fuse"];
+const NO_BUILDER: [&str; 2] = ["fbneo", "fuse"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RouteVerdict {
@@ -73,7 +73,10 @@ pub(crate) fn assess(input: &LaunchReadinessInput) -> RouteVerdict {
     {
         return RouteVerdict::Constructible;
     }
-    match gamer_play_action(input) {
+    // Only ever called by background workers (the route cache's worker and
+    // the background readiness check): they read the row's link answer
+    // themselves instead of being handed "not known yet".
+    match crate::storage_gate::waiting(|| gamer_play_action(input)) {
         GamerPlayAction::Launch(_) => RouteVerdict::Constructible,
         GamerPlayAction::BlockedTyped(blocker) => {
             RouteVerdict::Refused(refusal_for(plan, candidate, blocker))
@@ -187,6 +190,21 @@ fn refusal_for(
                          used instead."
                     ),
                     action,
+                );
+            }
+            if adapter == Some("ppsspp") {
+                // A PPSSPP program EmuWiz found by itself (an AppImage) is only
+                // started once the user has confirmed it.
+                return refuse(
+                    ReadinessPresentationState::NeedsEmulator,
+                    format!("Confirm which {name} to use"),
+                    format!(
+                        "EmuWiz could not build a launch request for {name} yet. If {name} \
+                         is an AppImage EmuWiz found by itself, open Emulators, then Settings, \
+                         and choose \"Use this installation\". Nothing was launched, and no \
+                         other emulator is used instead."
+                    ),
+                    ReadinessAction::SetUpEmulator,
                 );
             }
             refuse(
@@ -384,11 +402,13 @@ fn stamps_of(paths: &(Option<PathBuf>, Option<PathBuf>)) -> Stamps {
     }
 }
 
+/// On a worker thread: asked of the child reader, not looked at inside
+/// this process, unless the file is on this computer's own disks.
 fn stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let facts = crate::storage_gate::waiting(|| crate::storage_gate::facts(path))?;
     Some(FileStamp {
-        len: metadata.len(),
-        modified: metadata.modified().ok(),
+        len: facts.size,
+        modified: facts.modified_time(),
     })
 }
 
@@ -537,7 +557,12 @@ impl RouteCache {
         if self.unfinished() && due {
             self.verdict = None;
         }
-        if !self.in_flight {
+        // The route's files are read by the worker: counted against the
+        // storage's reader budget, and not started while the game's storage
+        // is not answering (asked again at the next look).
+        if !self.in_flight
+            && let Some(permit) = crate::storage_gate::permit(path)
+        {
             let LaunchReadinessInput::Plan { plan, .. } = input else {
                 unreachable!("Key::of only accepts plans")
             };
@@ -548,6 +573,7 @@ impl RouteCache {
                 let (assessor, input) = (self.assessor, input.clone());
                 let paths = stamp_paths(plan);
                 crate::gui_v2::backend::spawn_worker(move || {
+                    let _permit = permit;
                     let stamps = stamps_of(&paths);
                     let verdict =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assessor(&input)))
@@ -561,6 +587,7 @@ impl RouteCache {
                 self.in_flight = true;
                 let paths = stamp_paths(plan);
                 crate::gui_v2::backend::spawn_worker(move || {
+                    let _permit = permit;
                     let _ = tx.send((generation, Done::Stamps(stamps_of(&paths))));
                     if let Some(context) = repaint {
                         context.request_repaint();

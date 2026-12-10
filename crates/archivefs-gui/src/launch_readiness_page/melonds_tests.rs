@@ -97,7 +97,7 @@ impl Lab {
         let mut plan = plan_for(candidate.clone());
         plan.platform_id = Some("Nintendo DS".into());
         plan.game_key = Some(KEY.into());
-        standalone_launch_request(
+        standalone_launch_request_now(
             &plan,
             candidate,
             None,
@@ -248,11 +248,14 @@ fn unready_mounted_archived_or_wrong_container_content_never_builds_a_request() 
 }
 
 #[test]
-fn a_symlinked_rom_is_not_offered_for_launch() {
+fn a_library_link_to_the_rom_is_offered_and_a_broken_link_is_not() {
     let lab = Lab::new(0, direct_boot());
     let real = lab.dir.path().join("real.nds");
     std::fs::rename(&lab.content, &real).unwrap();
     std::os::unix::fs::symlink(&real, &lab.content).unwrap();
+    // Bound to the file the link leads to, through the shared link gate.
+    assert!(lab.request().is_some());
+    std::fs::remove_file(&real).unwrap();
     assert!(lab.request().is_none());
 }
 

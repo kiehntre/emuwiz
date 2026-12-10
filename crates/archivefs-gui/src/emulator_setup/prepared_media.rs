@@ -32,7 +32,12 @@ pub(crate) fn forget() {
     if let Ok(mut last) = LAST.lock() {
         *last = None;
     }
+    // The storage gate also holds each look for a few seconds; without this
+    // a freshly prepared copy is not seen until that answer ages out.
+    crate::storage_gate::recheck_kind(LOOK_KIND);
 }
+
+const LOOK_KIND: &str = "prepared-launch-copy";
 
 type Remembered = (
     PathBuf,
@@ -58,7 +63,16 @@ pub(crate) fn for_game(path: &Path, recorded: Option<&str>) -> Option<PreparedLa
     {
         return answer.clone();
     }
-    let answer = look_up(path, platform);
+    // The look includes the game file's own facts: on this thread only for
+    // a file on this computer's own disks, otherwise off it, with the held
+    // answer used meanwhile.
+    let answer = (*crate::storage_gate::looked(
+        LOOK_KIND,
+        path,
+        crate::storage_gate::also(&platform),
+        move |path| look_up(path, platform),
+    )?)
+    .clone();
     if let Ok(mut last) = LAST.lock() {
         *last = Some((
             path.to_path_buf(),

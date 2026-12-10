@@ -184,6 +184,15 @@ impl VisibilityPlan {
                 reason: "game content and sibling files",
             });
         }
+        // A linked game: the sandbox must also see the real file the link
+        // leads to. Only that file, read-only; never its folder.
+        if let Some(Ok(target)) = crate::launch::linked_content::linked_real_file(content_file) {
+            self.push(VisibilityGrant {
+                path: target,
+                access: Access::ReadOnly,
+                reason: "the linked game's real file",
+            });
+        }
         self
     }
 

@@ -104,7 +104,11 @@ fn fixture(root: &Path, kind: &str) -> VerifiedGameFixture {
     } else {
         "retroarch"
     });
-    fs::write(&executable, format!("#!/bin/sh\nrec=\"{root}/launch-record\"\n/bin/mkdir -p \"$rec\"\nprintf '%s\\n' \"$@\" > \"$rec/args.txt\"\nprintf '%s\\n' \"$$\" > \"$rec/pid\"\n/bin/sleep 1\ncode=0\nif [ -f \"{root}/exit-code\" ]; then read code < \"{root}/exit-code\"; fi\nif [ \"$code\" != 0 ]; then printf 'synthetic emulator failure\\n' >&2; fi\nexit \"$code\"\n", root=root.display())).unwrap();
+    // The record is of the game's own launch. Save tracking also starts
+    // RetroArch once, without a game, to measure its default folders
+    // (`--config <probe> --max-frames=3`); that run is not a launch and is
+    // not recorded, so it can never stand in for one or overwrite one.
+    fs::write(&executable, format!("#!/bin/sh\nif [ \"$1\" = --config ] && [ \"$3\" = --max-frames=3 ] && [ \"$#\" = 3 ]; then exit 0; fi\nrec=\"{root}/launch-record\"\n/bin/mkdir -p \"$rec\"\nprintf '%s\\n' \"$@\" > \"$rec/args.txt\"\nprintf '%s\\n' \"$$\" > \"$rec/pid\"\n/bin/sleep 1\ncode=0\nif [ -f \"{root}/exit-code\" ]; then read code < \"{root}/exit-code\"; fi\nif [ \"$code\" != 0 ]; then printf 'synthetic emulator failure\\n' >&2; fi\nexit \"$code\"\n", root=root.display())).unwrap();
     archivefs_core::verified_game_fixture::compile_native_test_executable(
         &executable,
         &fs::read_to_string(&executable).unwrap(),
@@ -647,7 +651,7 @@ fn library_double_x(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, refuse
     let game = blue.game;
     let mut fresh = crate::gui_v2::native_workflows::NativeWorkflows::new(blue.context.clone());
     fresh.app.launch_retroarch.use_probe(Arc::new(TestProbe));
-    blue.app.native_workflows = Some(fresh);
+    blue.app.native_workflows = Some(Box::new(fresh));
     blue.app.router.current = Route::BrowsePlay;
     blue.paint();
     blue.app.focus_library_card_for_test(game);
@@ -737,7 +741,7 @@ fn big_picture_unchecked(blue: &mut Blue, root: &Path, rom: &Path, kind: &str, c
     // disposable profile's probe is set, as `Blue::open_game` does.)
     let mut fresh = crate::gui_v2::native_workflows::NativeWorkflows::new(blue.context.clone());
     fresh.app.launch_retroarch.use_probe(Arc::new(TestProbe));
-    blue.app.native_workflows = Some(fresh);
+    blue.app.native_workflows = Some(Box::new(fresh));
     blue.app.router.current = Route::BrowsePlay;
     blue.app.enter_big_picture(&blue.context);
     blue.paint();

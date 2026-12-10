@@ -8,16 +8,19 @@
 //! on; this module owns the page state and its drawing. Nothing here needs the
 //! library database: the page hands its games over.
 
+use super::keep_progress_view::{KeptRow, RecoveryAction, RecoveryChoice, RecoveryRow, UndoChoice};
 use crate::ui::components::{
     ActionStyle, StatusTone, action_button, banner, card, format_size, status_badge, tab_row,
 };
+use archivefs_core::cheat_finder::pine::keep;
 use archivefs_core::memory_card_inventory::restore_guard::{
     ProcScanQuiescence, Ps2RestoreDiscovery, Ps2RestorePhase,
 };
 use archivefs_core::memory_card_manager::{
     CardHealth, CardPlatform,
-    backup::{self as card_backup, CardBackup},
+    backup::{self as card_backup, CardBackup, CardRepair},
     restore::{self, Places, RestorePreview},
+    retention,
 };
 use archivefs_core::save_library::{
     self as saves, EntryKind, GameSaves, SaveEntry, SaveLibrary, SearchRoots, StateEmulator,
@@ -30,9 +33,9 @@ use archivefs_core::save_library::{
     states,
     storage::{Guard, Storage},
 };
-use archivefs_core::save_snapshots::tree_restore::safety::QuiescenceProvider;
+use archivefs_core::save_snapshots::tree_restore::safety::{FilesystemSpace, QuiescenceProvider};
 use eframe::egui;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +55,11 @@ pub(super) struct Folders {
     pub exports: PathBuf,
     pub links: PathBuf,
     pub journals: PathBuf,
+    /// Saves a Cheat Finder session with Keep Progress left waiting.
+    pub recoveries: PathBuf,
+    /// Where Cheat Finder sessions have their folders: one that never
+    /// reached its close may still hold saves to offer.
+    pub finder_sessions: Option<PathBuf>,
 }
 
 impl Folders {
@@ -70,6 +78,10 @@ impl Folders {
             exports: preserve::default_export_root().map_err(text)?,
             links: Links::default_path().map_err(text)?,
             journals: Places::standard().map_err(text)?.journals,
+            recoveries: keep::default_records_dir()?,
+            finder_sessions: archivefs_core::cheat_finder::finder::default_scratch_parent()
+                .ok()
+                .and_then(|parent| std::fs::canonicalize(parent).ok()),
         })
     }
 }
@@ -96,6 +108,8 @@ enum Tab {
     Games,
     Cards,
     Backups,
+    /// Saves from Cheat Finder sessions waiting for a decision.
+    Recovery,
 }
 
 /// What the page asks its owner to do.
@@ -116,6 +130,15 @@ pub(super) enum Act {
     Restore(Box<RestorePreview>),
     /// Take back the change this journal records.
     Undo(PathBuf),
+    /// A decision about saves a Cheat Finder session left waiting.
+    Recovery(RecoveryAction),
+    /// Delete this card backup (its file), as just confirmed.
+    DeleteBackup(PathBuf),
+    /// Delete a backup something still needs: the person confirmed against
+    /// exactly these holds.
+    DeleteProtected(PathBuf, Vec<retention::Hold>),
+    /// A repair was not confirmed: drop the repaired copy made for it.
+    DropRepair(Box<CardBackup>),
 }
 
 /// What EmuWiz keeps: backups, and the changes made to cards.
@@ -124,6 +147,16 @@ struct Kept {
     card_backups: Vec<CardBackup>,
     backups: Vec<SaveBackup>,
     changes: Ps2RestoreDiscovery,
+    recoveries: Vec<RecoveryRow>,
+    /// Session folders kept because their card could not be read in full:
+    /// the folder and why. Never removed by EmuWiz.
+    preserved_cards: Vec<(PathBuf, String)>,
+    /// What keeps each card backup (by its file); none: it may be deleted.
+    holds: HashMap<PathBuf, Vec<retention::Hold>>,
+    /// Card changes whose Undo can succeed now.
+    undo_ok: HashSet<PathBuf>,
+    /// Merges Keep Progress made, for Undo of single saves.
+    kept_saves: Vec<KeptRow>,
 }
 
 struct Loaded {
@@ -144,7 +177,7 @@ struct Done {
 
 enum Outcome {
     Loaded(Box<Loaded>),
-    Done(Done),
+    Done(Box<Done>),
     Checked(PathBuf, String),
     Preview(Result<Box<RestorePreview>, String>),
     Failed(String),
@@ -326,6 +359,11 @@ pub(super) struct State {
     disc_jobs: Vec<DiscJob>,
     checker: Option<DiscChecker>,
     kept: Kept,
+    /// What is ticked in each waiting Cheat Finder recovery.
+    recovery_choices: HashMap<PathBuf, RecoveryChoice>,
+    undo_choices: HashMap<PathBuf, UndoChoice>,
+    /// The backup whose Delete is being confirmed.
+    confirm_delete: Option<PathBuf>,
     /// Shown before a card is replaced, until it is or is not.
     restoring: Option<Box<RestorePreview>>,
     /// A card changed and its saves are to be read again.
@@ -975,6 +1013,13 @@ impl State {
             Act::ExportOne(_) | Act::ExportWhole(_) => "Exporting and verifying…",
             Act::Restore(_) => "Backing up the card, then restoring and verifying…",
             Act::Undo(_) => "Undoing and verifying…",
+            Act::Recovery(RecoveryAction::Discard(_)) => "Closing the recovery…",
+            Act::Recovery(RecoveryAction::UndoSaves { .. }) => {
+                "Backing up the card, then undoing and verifying…"
+            }
+            Act::DeleteBackup(_) | Act::DeleteProtected(..) => "Deleting the backup…",
+            Act::Recovery(_) => "Backing up the card, then merging and verifying…",
+            Act::DropRepair(_) => "Removing the unused repaired copy…",
         };
         let emulators = self.emulators();
         self.start(ctx, busy, move || {
@@ -991,9 +1036,20 @@ impl State {
                         .map_err(|error| format!("Nothing was exported: {error}"))
                 }
                 Act::Restore(preview) => {
+                    let repaired = preview.backup.repair.clone();
+                    let repaired_copy = repaired.is_some().then(|| preview.backup.clone());
                     restore::restore_with(&preview, &folders.places(), &guard, &*emulators)
                         .map(|done| {
                             changed = true;
+                            if let Some(repair) = &repaired {
+                                return format!(
+                                    "Repaired and verified: {} on {}. Games can find it again. \
+                                     The card as it was is kept as a backup; Undo is under \
+                                     “Card changes”.",
+                                    repair.save_name,
+                                    done.card.display()
+                                );
+                            }
                             let notice = done.notice.unwrap_or_default();
                             let kept = if done.previous.is_some() {
                                 "The card as it was is kept as a backup; "
@@ -1006,7 +1062,26 @@ impl State {
                                 done.card.display()
                             )
                         })
-                        .map_err(|error| format!("The restore did not finish: {error}"))
+                        .map_err(|error| {
+                            // A repair that did not happen leaves no copy among the backups.
+                            if let Some(copy) = &repaired_copy {
+                                let _ = card_backup::discard_unused_repair(
+                                    copy,
+                                    &folders.card_backups,
+                                    &folders.journals,
+                                );
+                            }
+                            format!("The restore did not finish: {error}")
+                        })
+                }
+                Act::DropRepair(copy) => {
+                    card_backup::discard_unused_repair(
+                        &copy,
+                        &folders.card_backups,
+                        &folders.journals,
+                    )
+                    .map(|_| "Repair cancelled. Your card was not changed.".to_string())
+                    .map_err(|error| format!("The unused repaired copy was not removed: {error}"))
                 }
                 Act::Undo(journal) => {
                     // What it undoes, for saying so; Undo reads the journal itself.
@@ -1022,12 +1097,21 @@ impl State {
                         })
                         .map_err(|error| format!("Undo did not finish: {error}"))
                 }
+                Act::Recovery(asked) => {
+                    let done = recover(asked, &folders, &guard, &*emulators);
+                    changed = done.is_ok();
+                    done
+                }
+                Act::DeleteBackup(file) => delete_backup(&file, None, &folders),
+                Act::DeleteProtected(file, understood) => {
+                    delete_backup(&file, Some(&understood), &folders)
+                }
             };
-            Outcome::Done(Done {
+            Outcome::Done(Box::new(Done {
                 text,
                 kept: kept_in(&folders, &guard, &mut Vec::new()),
                 changed,
-            })
+            }))
         });
     }
 
@@ -1050,6 +1134,45 @@ impl State {
         self.start(ctx, "Looking at the backup and the card…", move || {
             preview_at(&record, place.as_deref(), &guard)
         });
+    }
+
+    /// Makes a repaired copy of the card for one save games cannot find, keeps
+    /// it like a backup, and shows the restore of it; the card is only read.
+    fn prepare_repair(&mut self, ctx: &egui::Context, card: PathBuf, save: String) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(folders) = self.folders.clone() else {
+            return;
+        };
+        let guard = self.guard.clone();
+        self.restoring = None;
+        self.start(
+            ctx,
+            "Making a repaired copy of the card and checking it…",
+            move || {
+                if let Err(why) = guard.require_local(&card) {
+                    return Outcome::Preview(Err(why));
+                }
+                match card_backup::repaired_backup(&card, &save, &folders.card_backups) {
+                    Ok(repaired) => Outcome::Preview(
+                        restore::preview(&repaired.record_file(), None, &guard)
+                            .map(Box::new)
+                            .map_err(|error| {
+                                let _ = card_backup::discard_unused_repair(
+                                    &repaired,
+                                    &folders.card_backups,
+                                    &folders.journals,
+                                );
+                                format!("The repaired copy cannot be put on the card now: {error}")
+                            }),
+                    ),
+                    Err(error) => Outcome::Preview(Err(format!(
+                        "The save was not repaired: {error}. Your card was not changed."
+                    ))),
+                }
+            },
+        );
     }
 
     /// The same, for a place the person chooses.
@@ -1211,11 +1334,178 @@ fn kept_in(folders: &Folders, guard: &Guard, skipped: &mut Vec<saves::SkippedFol
     } else {
         Ps2RestoreDiscovery::default()
     };
+    let recoveries = if local(&folders.recoveries) {
+        // A session that was keeping progress and never reached its close:
+        // its saves join those waiting. No card is written.
+        if let Some(sessions) = &folders.finder_sessions
+            && local(&folders.card_backups)
+        {
+            for said in archivefs_core::cheat_finder::pine::player::offer_leftover_progress(
+                sessions,
+                &folders.places(),
+                &folders.recoveries,
+            ) {
+                log::info!("save manager: {said}");
+            }
+        }
+        keep::waiting_recoveries(&folders.recoveries)
+            .into_iter()
+            .map(|listed| RecoveryRow {
+                losses: match &listed.state {
+                    Ok(_) => keep::whole_card_losses(&listed.record),
+                    Err(why) => Err(why.clone()),
+                },
+                discard_removes: keep::discard_removes(
+                    &listed.record,
+                    &folders.places(),
+                    &folders.recoveries,
+                ),
+                listed,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Session cards kept because they could not be read in full: read-only,
+    // so listed whether or not EmuWiz's own folders exist yet.
+    let preserved_cards = match &folders.finder_sessions {
+        Some(sessions) if local(sessions) => {
+            archivefs_core::cheat_finder::pine::player::preserved_session_cards(sessions)
+        }
+        _ => Vec::new(),
+    };
+    let (holds, undo_ok, kept_saves) = if local(&folders.card_backups) && local(&folders.recoveries)
+    {
+        let places = folders.places();
+        let holds = retention::survey(&places, &keep::all_holds(&folders.recoveries))
+            .into_iter()
+            .map(|used| (used.backup.backup_file, used.holds))
+            .collect();
+        let undo_ok = changes
+            .records
+            .iter()
+            .filter(|change| change.undo_available && retention::undo_can_succeed(&change.path))
+            .map(|change| change.path.clone())
+            .collect();
+        let kept_saves = keep::kept_history(&folders.recoveries)
+            .into_iter()
+            .map(|(record, status)| KeptRow { record, status })
+            .collect();
+        (holds, undo_ok, kept_saves)
+    } else {
+        Default::default()
+    };
     Kept {
         card_backups,
         backups,
         changes,
+        recoveries,
+        preserved_cards,
+        holds,
+        undo_ok,
+        kept_saves,
     }
+}
+
+/// Carries out a decision about waiting Cheat Finder saves through the
+/// core's keep-saves functions.
+fn recover(
+    asked: RecoveryAction,
+    folders: &Folders,
+    guard: &Guard,
+    emulators: &dyn QuiescenceProvider,
+) -> Result<String, String> {
+    let now = archivefs_core::memory_card_inventory::restore_guard::unix_now();
+    let space = FilesystemSpace;
+    let keep_automatic = keep::keep_setting();
+    let keeping = |work: &Path| keep::Keeping {
+        serial: String::new(),
+        work: work.to_path_buf(),
+        card_backups: folders.card_backups.clone(),
+        journals: folders.journals.clone(),
+        records: folders.recoveries.clone(),
+        guard,
+        quiescence: emulators,
+        space: &space,
+        keep_automatic,
+        unix_seconds: now,
+    };
+    let kept_text = |kept: &keep::Kept| {
+        format!(
+            "Kept {} on {}. The card as it was is kept as a backup; each kept save can be undone \
+             on its own under “Cheat Finder saves”. {}",
+            kept.saves.join(", "),
+            kept.card.display(),
+            kept.note.clone().unwrap_or_default()
+        )
+    };
+    match asked {
+        RecoveryAction::Keep {
+            record,
+            names,
+            session_copy,
+        } => keep::with_work_folder(&folders.recoveries, now, |work| {
+            keep::recover_saves(&record, &names, &session_copy, &keeping(work))
+        })
+        .map(|kept| kept_text(&kept))
+        .map_err(|why| format!("Nothing was kept: {why}")),
+        RecoveryAction::Discard(record) => keep::discard(&record, &keeping(&folders.recoveries))
+            .map_err(|why| format!("The recovery was not closed: {why}")),
+        RecoveryAction::UndoSaves {
+            record,
+            names,
+            even_if_changed,
+        } => keep::with_work_folder(&folders.recoveries, now, |work| {
+            keep::undo_saves(&record, &names, &even_if_changed, &keeping(work))
+        })
+        .map(|kept| {
+            format!(
+                "Undone: {} on {}. Every other save on the card is as it was; the card before the \
+                 Undo is kept as a backup.",
+                kept.saves.join(", "),
+                kept.card.display()
+            )
+        })
+        .map_err(|why| format!("Nothing was undone: {why}")),
+        RecoveryAction::WholeCard { record, losses } => {
+            keep::with_work_folder(&folders.recoveries, now, |work| {
+                keep::replace_whole_card(&record, &losses, &keeping(work))
+            })
+            .map(|kept| format!("The whole card was replaced. {}", kept_text(&kept)))
+            .map_err(|why| format!("The card was not replaced: {why}"))
+        }
+    }
+}
+
+/// Deletes one card backup the person chose, if nothing holds it now (looked
+/// at again here, not taken from the page).
+fn delete_backup(
+    file: &Path,
+    understood: Option<&[retention::Hold]>,
+    folders: &Folders,
+) -> Result<String, String> {
+    let uses = retention::survey(&folders.places(), &keep::all_holds(&folders.recoveries));
+    let used = uses
+        .iter()
+        .find(|u| u.backup.backup_file == file)
+        .ok_or_else(|| {
+            format!(
+                "{} is no longer listed; nothing was deleted",
+                file.display()
+            )
+        })?;
+    match understood {
+        None => retention::delete(&folders.card_backups, used),
+        Some(holds) => retention::delete_protected(&folders.card_backups, used, holds),
+    }
+    .map(|bytes| {
+        format!(
+            "Deleted {} ({:.1} MB freed).",
+            file.display(),
+            bytes as f64 / 1_048_576.0
+        )
+    })
+    .map_err(|why| format!("Nothing was deleted: {why}"))
 }
 
 /// What an Undo did, as the question promised it: a card that was put where

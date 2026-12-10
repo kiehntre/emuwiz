@@ -43,7 +43,7 @@ use archivefs_core::diagnostics::profiles::{
     DiscoveredProfiles, LinuxEmulatorInstallationEvidence, PpssppReadinessAssessment,
     ProfileAssessmentReport, Rpcs3ReadinessAssessment, XemuReadinessAssessment,
     XeniaReadinessAssessment, assess_emulator_profiles, assess_ppsspp_readiness,
-    assess_rpcs3_readiness, assess_xemu_readiness, assess_xenia_readiness,
+    assess_rpcs3_readiness, assess_xemu_readiness, assess_xenia_readiness_with,
     discover_linux_emulator_installations, discover_managed_appimage_installations,
     managed_appimage_executable_for, managed_scan_targets, profile_destination_directories,
 };
@@ -59,9 +59,10 @@ use archivefs_core::emulator_environment::HostReadOnlyFilesystem;
 use archivefs_core::emulator_environment::retroarch::{
     DiscoveryEnvironment, ProfileKind, ProfileScope,
 };
+#[cfg(test)]
+use archivefs_core::game_identity::inspect_catalogued_game_identity;
 use archivefs_core::game_identity::{
     GameIdentityReport, IdentityImageFormat, IdentityKind, IdentityStatus,
-    inspect_catalogued_game_identity,
 };
 use archivefs_core::patch_manager::{
     BrowserImportErrorKind, BrowserImportKind, BrowserImportLocalIdentity, BrowserImportOutcome,
@@ -220,6 +221,7 @@ mod gamer_view;
 use gamer_view::*;
 mod emulator_setup_focus;
 use emulator_setup_focus::*;
+mod library_busy;
 mod library_rows;
 use library_rows::{
     ArchiveRow, LibraryRowFilters, LoadedData, MergedDisplayRowsCache, MergedDisplayRowsKey,
@@ -277,6 +279,10 @@ mod screenscraper_page;
 mod screenscraper_restricted_file_store;
 mod screenscraper_secret_store;
 mod selected_game_readiness;
+mod shutdown;
+pub use shutdown::finish_before_exit;
+mod online_permission;
+mod storage_gate;
 use dat_identity_panel::*;
 mod source_controller;
 #[allow(unused_imports)]
@@ -454,11 +460,10 @@ struct StderrLogger;
 
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        // At trace level the network library writes whole addresses, and some
-        // are temporary credentials.
-        let quotes_addresses =
-            metadata.level() == log::Level::Trace && metadata.target().starts_with("ureq");
-        metadata.level() <= log::max_level() && !quotes_addresses
+        // The network library can write whole addresses, and some carry
+        // credentials: one shared rule drops those records.
+        metadata.level() <= log::max_level()
+            && !archivefs_core::log_record_may_quote_addresses(metadata)
     }
 
     fn log(&self, record: &log::Record<'_>) {

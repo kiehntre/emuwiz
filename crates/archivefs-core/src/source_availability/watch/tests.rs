@@ -1,0 +1,403 @@
+use super::super::tests::{real, stalling};
+use super::super::{FileKind, MAX_PER_MOUNT};
+use super::*;
+use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
+
+/// Everything under `first` is on one remote mount, everything else on
+/// another.
+fn watch(first: &Path, overdue: Duration) -> StorageWatch {
+    let first = first.to_path_buf();
+    StorageWatch::with_timing(
+        real(),
+        Arc::new(move |path: &Path| Place {
+            storage: Storage::Remote,
+            mount_id: Some(if path.starts_with(&first) { 1 } else { 2 }),
+            absent: false,
+            through_link: false,
+        }),
+        Duration::from_millis(50),
+        overdue,
+    )
+}
+
+fn settle<T>(mut ask: impl FnMut() -> Held<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        match ask() {
+            Held::Known(answer) => return answer,
+            Held::Pending => {
+                assert!(Instant::now() < until, "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn size_of(path: &Path) -> u64 {
+    fs::metadata(path).unwrap().len()
+}
+
+fn read(path: &Path) -> usize {
+    fs::read(path).map(|bytes| bytes.len()).unwrap_or(0)
+}
+
+/// Lets go of every reader held by the pipe, as storage that answers again.
+fn release(watch: &StorageWatch, pipe: &Path) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while watch.readers() > 0 {
+        if let Ok(writer) = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(pipe)
+        {
+            drop(writer);
+        }
+        assert!(Instant::now() < until, "held readers never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn facts_and_content_come_off_the_calling_thread_and_an_unchanged_file_is_read_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    let woken = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&woken);
+    watch.set_waker(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    // The first look hands nothing over: it is asked off this thread.
+    assert_eq!(watch.stat(&file, true), Held::Pending);
+    let facts = settle(|| watch.stat(&file, true)).answered().unwrap();
+    assert_eq!((facts.kind, facts.size), (FileKind::File, 5));
+    assert!(woken.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        settle(|| watch.stat(&dir.path().join("gone"), true)),
+        Bounded::Absent
+    );
+
+    let found = settle(|| watch.found("size", &file, 0, size_of));
+    assert_eq!(found.answered().as_deref(), Some(&5));
+    assert_eq!(watch.jobs_run(), 1);
+    // Selected again and again, the unchanged file is never read again.
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            watch.found("size", &file, 0, size_of),
+            Held::Known(Bounded::Answered(Arc::new(5)))
+        );
+    }
+    assert_eq!(watch.jobs_run(), 1);
+    // A changed file is, though its length is the same: the answer is
+    // counted by reads here, since the length cannot show it.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&file, b"again").unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while watch.jobs_run() < 2 {
+        let _ = watch.found("size", &file, 0, size_of);
+        assert!(
+            Instant::now() < until,
+            "the changed file was not read again"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(watch.jobs_run(), 2);
+    // And so is one whose other evidence changed.
+    assert_eq!(
+        settle(|| watch.found("size", &file, 1, size_of))
+            .answered()
+            .as_deref(),
+        Some(&5)
+    );
+    assert_eq!(watch.jobs_run(), 3);
+    assert_eq!(watch.readers(), 0);
+}
+
+fn first_byte(path: &Path) -> u8 {
+    fs::read(path).unwrap()[0]
+}
+
+/// Waits until the watch hands over `want` as the file's first byte.
+fn until_first_byte(watch: &StorageWatch, file: &Path, want: u8, why: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Held::Known(Bounded::Answered(byte)) = watch.found("first", file, 0, first_byte)
+            && *byte == want
+        {
+            return;
+        }
+        assert!(Instant::now() < until, "{why}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The length never changes here, so a remembered answer held against the
+/// length alone would be handed over for the rewritten file each time.
+#[test]
+fn a_same_length_rewrite_is_read_again_even_with_its_modification_time_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let written = fs::metadata(&file).unwrap().modified().unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    until_first_byte(&watch, &file, b'f', "the file was not read");
+    assert_eq!(watch.jobs_run(), 1);
+
+    // Rewritten in place to the same length: a new modification time.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&file, b"other").unwrap();
+    until_first_byte(
+        &watch,
+        &file,
+        b'o',
+        "a same-length rewrite was not read again",
+    );
+    assert_eq!(watch.jobs_run(), 2);
+
+    // Rewritten again and its modification time put back, as a patcher or a
+    // copy that keeps timestamps does. Only the change time tells.
+    std::thread::sleep(Duration::from_millis(50));
+    let before = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, b"third").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), before);
+    assert_ne!(before, written);
+    until_first_byte(
+        &watch,
+        &file,
+        b't',
+        "a rewrite with its modification time put back was not read again",
+    );
+    assert_eq!(watch.jobs_run(), 3);
+    assert_eq!(watch.readers(), 0);
+}
+
+/// On storage that cannot show a replaced file, an answer a checksum is
+/// shown from stands for a limited time only: found again after it, with
+/// the held answer handed over meanwhile. With no limit it is held.
+#[test]
+fn an_aged_answer_is_found_again_and_handed_over_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    let age = Some(Duration::from_millis(200));
+    assert_eq!(
+        settle(|| watch.found_within("first", &file, 0, age, first_byte)),
+        Bounded::Answered(Arc::new(b'f'))
+    );
+    assert_eq!(watch.jobs_run(), 1);
+    // Young: held. No limit: held however old.
+    assert!(matches!(
+        watch.found_within("first", &file, 0, age, first_byte),
+        Held::Known(Bounded::Answered(_))
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(
+        watch.found("first", &file, 0, first_byte),
+        Held::Known(Bounded::Answered(_))
+    ));
+    assert_eq!(watch.jobs_run(), 1);
+    // Aged: handed over at once, and read again off this thread.
+    assert_eq!(
+        watch.found_within("first", &file, 0, age, first_byte),
+        Held::Known(Bounded::Answered(Arc::new(b'f')))
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while watch.jobs_run() < 2 {
+        assert!(
+            Instant::now() < until,
+            "the aged answer was not found again"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A change that affects every held answer of one kind (a prepared copy was
+/// made) drops them all at once, so the next look is computed afresh instead
+/// of handing over the stale answer; other kinds stay held.
+#[test]
+fn forgetting_a_kind_drops_its_held_answers_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("disk.adf");
+    fs::write(&file, b"first").unwrap();
+    let watch = watch(Path::new("/nowhere"), Duration::from_secs(30));
+    for kind in ["first", "other"] {
+        assert_eq!(
+            settle(|| watch.found(kind, &file, 0, first_byte)),
+            Bounded::Answered(Arc::new(b'f'))
+        );
+    }
+    watch.forget_kind("first");
+    assert!(matches!(
+        watch.found("other", &file, 0, first_byte),
+        Held::Known(Bounded::Answered(_))
+    ));
+    assert!(
+        !matches!(
+            watch.found("first", &file, 0, first_byte),
+            Held::Known(Bounded::Answered(_))
+        ),
+        "the forgotten answer was handed over again"
+    );
+}
+
+#[test]
+fn storage_that_stalls_after_a_good_answer_is_said_within_the_deadline_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = dir.path().join("stalled");
+    fs::create_dir(&stalled).unwrap();
+    // Listed at once; a read of it never comes back until a writer opens it.
+    let pipe = stalling(&stalled);
+    let healthy = dir.path().join("healthy.bin");
+    fs::write(&healthy, b"fine").unwrap();
+    let watch = watch(&stalled, Duration::from_millis(300));
+
+    // The check answers: the storage lists the file.
+    assert!(settle(|| watch.stat(&pipe, true)).answered().is_some());
+    assert!(matches!(
+        watch.mount_state(&pipe),
+        MountState::Answering { .. }
+    ));
+    // The read after it does not come back. The caller is never held.
+    let asked = Instant::now();
+    assert_eq!(watch.found("read", &pipe, 0, read), Held::Pending);
+    assert!(asked.elapsed() < Duration::from_millis(100));
+    let said = settle(|| match watch.unavailable(&pipe) {
+        Some(detail) => Held::Known(detail),
+        None => Held::Pending,
+    });
+    assert!(asked.elapsed() < Duration::from_secs(3));
+    assert_eq!(said, "A background read of this storage has not finished.");
+    // Nothing more is started on it, and what is asked is answered at once.
+    assert_eq!(watch.stat(&pipe, true), Held::Known(Bounded::Stalled));
+    assert_eq!(
+        watch.found("other", &pipe, 0, read),
+        Held::Known(Bounded::Stalled)
+    );
+    assert!(matches!(watch.permit(&pipe, 0), Err(Refused::Stalled(_))));
+    assert_eq!(watch.readers(), 1);
+
+    // Other storage is asked and read as usual meanwhile.
+    assert_eq!(
+        settle(|| watch.found("read", &healthy, 0, read))
+            .answered()
+            .as_deref(),
+        Some(&4)
+    );
+    assert!(watch.permit(&healthy, 0).is_ok());
+
+    // The storage answers again: the held reader ends, and a Recheck is
+    // all it takes.
+    release(&watch, &pipe);
+    watch.forget(&pipe);
+    assert_eq!(watch.mount_state(&pipe), MountState::Unknown);
+    assert!(settle(|| watch.stat(&pipe, true)).answered().is_some());
+    assert!(!watch.mount_state(&pipe).stalled());
+}
+
+#[test]
+fn repeated_attempts_on_stalled_storage_never_pass_the_shared_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = dir.path().join("stalled");
+    fs::create_dir(&stalled).unwrap();
+    let pipe = stalling(&stalled);
+    let healthy = dir.path().join("healthy.bin");
+    fs::write(&healthy, b"fine").unwrap();
+    let watch = watch(&stalled, Duration::from_secs(60));
+    assert!(settle(|| watch.stat(&pipe, true)).answered().is_some());
+    // Selection, Recheck and Play again and again: each a reader of its own.
+    const KINDS: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut started = 0;
+    let mut last = None;
+    for _ in 0..3 {
+        for kind in KINDS {
+            match watch.found(kind, &pipe, 0, read) {
+                Held::Pending => {
+                    started += usize::from(watch.state().working.contains(&(kind, pipe.clone())));
+                }
+                Held::Known(answer) => last = Some(answer),
+            }
+            assert!(watch.readers() <= MAX_PER_MOUNT, "{}", watch.readers());
+        }
+    }
+    assert_eq!(watch.readers(), MAX_PER_MOUNT);
+    assert_eq!(started, 3 * MAX_PER_MOUNT, "the same three, asked again");
+    // Past the budget it says so, in words for a card.
+    let refused = last.unwrap();
+    assert_eq!(refused, Bounded::BudgetSpent);
+    assert!(refused.refusal().unwrap().contains("have not ended"));
+    assert!(matches!(watch.permit(&pipe, 0), Err(Refused::BudgetSpent)));
+    // Storage that answers is not held back by it.
+    assert_eq!(
+        settle(|| watch.found("read", &healthy, 0, read))
+            .answered()
+            .as_deref(),
+        Some(&4)
+    );
+    // When the storage answers, every held reader ends and the room is back.
+    release(&watch, &pipe);
+    assert!(matches!(
+        watch.permit(&pipe, 0),
+        Ok(_) | Err(Refused::Checking)
+    ));
+}
+
+/// What every launch worker asks before it starts anything: storage that
+/// stopped after a good answer refuses the launch within the reader's
+/// deadline, and a second launch is refused at once with no new reader.
+#[test]
+fn a_launch_on_storage_that_stalled_after_a_good_answer_is_refused_within_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = dir.path().join("stalled");
+    fs::create_dir(&stalled).unwrap();
+    let pipe = stalling(&stalled);
+    let watch = watch(&stalled, Duration::from_millis(300));
+    // The card's good answer, from a while ago.
+    let good = ProbeResult {
+        availability: Availability::Available,
+        storage: Storage::Remote,
+        elapsed: Duration::from_millis(1),
+        bytes_read: 4096,
+        reader_ended: true,
+        detail: "delivered".into(),
+    };
+    watch.note_probe(&pipe, &good);
+    // Fresh enough: a launch right after it starts on it, with no reader.
+    assert!(
+        watch
+            .probe_waiting(&pipe, Duration::from_secs(60))
+            .availability
+            .playable()
+    );
+    assert_eq!(watch.readers(), 0);
+    // Too old for a launch: asked now, and the storage does not deliver.
+    let asked = Instant::now();
+    let refused = watch.probe_waiting(&pipe, Duration::ZERO);
+    assert!(!refused.availability.playable(), "{refused:?}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        asked.elapsed()
+    );
+    // Pressed again: refused at once, and nothing more is started.
+    let readers = watch.readers();
+    let again = Instant::now();
+    assert!(
+        !watch
+            .probe_waiting(&pipe, Duration::ZERO)
+            .availability
+            .playable()
+    );
+    assert!(again.elapsed() < Duration::from_millis(500));
+    assert_eq!(watch.readers(), readers);
+    release(&watch, &pipe);
+}

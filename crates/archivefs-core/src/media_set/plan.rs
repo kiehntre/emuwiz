@@ -14,7 +14,10 @@ pub fn media_swap_plan(set: &MediaSet, profile: Option<&MediaProfile>) -> MediaS
         .collect::<Vec<_>>();
     let mut warnings = set.warnings.clone();
     let mut steps = Vec::new();
-    if set.state != MediaSetState::CompleteSet {
+    // A player-confirmed order is the one unverified set a plan is made for.
+    if set.state != MediaSetState::CompleteSet
+        && !super::player_confirmed::player_confirmed_launchable(set)
+    {
         blockers.push(issue(
             ConflictKind::UnprovenGrouping,
             format!(

@@ -72,7 +72,18 @@ fn verified_needs_the_same_fingerprinted_build_and_core_and_nothing_else_is_cert
     // Another emulator, or another core: known incompatible.
     let mut other_core = made.clone();
     other_core.core_library_name = Some("Other".into());
-    for now in [fs_uae(Some(a.clone())), other_core] {
+    // Another core is refused even when the RetroArch build also changed or
+    // is unknown (review #774): the build check must not hide it as Unknown.
+    let mut other_core_and_build = retroarch(Some(&h('b')), Some(&h('d')));
+    other_core_and_build.core_library_name = Some("Other".into());
+    let mut other_core_no_build = retroarch(None, Some(&c));
+    other_core_no_build.core_library_name = Some("Other".into());
+    for now in [
+        fs_uae(Some(a.clone())),
+        other_core,
+        other_core_and_build,
+        other_core_no_build,
+    ] {
         assert!(
             matches!(
                 compatibility(&made, &now),
@@ -490,6 +501,16 @@ fn only_a_state_emuwiz_saw_written_for_a_game_is_tied_to_it() {
     let tied = identity(&seen);
     assert_eq!(tied.len(), 1);
     assert_eq!(tied[0].value.as_deref(), Some(key.as_str()));
+    // Review of #780: named and timed like the game's state is a candidate.
+    // It never reads as verified, so it never joins a game as its own and
+    // its key never reaches a backup.
+    assert_eq!(
+        tied[0].status,
+        crate::game_identity::IdentityStatus::Candidate
+    );
+    let listed = inventory.records.iter().find(|r| r.path == seen).unwrap();
+    assert_eq!(run_candidate_key(listed), Some(key.as_str()));
+    assert!(!crate::save_state_compatibility::same_game(&tied, &tied));
     assert!(
         identity(&unseen).is_empty(),
         "a file name is never evidence"

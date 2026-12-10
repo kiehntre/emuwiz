@@ -43,6 +43,9 @@ pub(crate) fn poll_and_reconcile(app: &mut ArchiveFsApp, context: &egui::Context
     if let Ok(mut beebjit) = app.emulator_readiness.beebjit.lock() {
         beebjit.set_repaint_context(context);
     }
+    if let Ok(mut ryujinx) = app.emulator_readiness.ryujinx.lock() {
+        ryujinx.set_repaint_context(context);
+    }
     app.reconcile_library_tab();
     app.reconcile_problems_repair_tab();
     app.reconcile_sources_tab();

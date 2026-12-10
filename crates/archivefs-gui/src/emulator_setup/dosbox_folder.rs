@@ -45,7 +45,12 @@ pub(crate) fn poll(context: &egui::Context) {
 pub(crate) fn has_one(path: &Path) -> bool {
     ANSWERS.with_borrow_mut(|answers| {
         answers.lookup(path, Instant::now(), |path| {
-            archivefs_core::launch::locate_dosbox_game_directory(path, None).is_some()
+            // A game linked into the library by its folder is found through
+            // the shared link gate, in the real folder the link leads to.
+            matches!(
+                archivefs_core::launch::locate_linked_dosbox_game(path),
+                Ok(Some(_))
+            ) || archivefs_core::launch::locate_dosbox_game_directory(path, None).is_some()
         })
     })
 }
@@ -83,11 +88,18 @@ impl Answers {
         self.collect();
         let held = self.known.get(path).copied();
         let due = held.is_none_or(|(_, read_at)| now.saturating_duration_since(read_at) >= REFRESH);
-        if due && !self.pending.contains_key(path) && self.pending.len() < MAX_WORKERS {
+        // Counted against the storage's reader budget; not started while
+        // the storage is not answering.
+        if due
+            && !self.pending.contains_key(path)
+            && self.pending.len() < MAX_WORKERS
+            && let Some(permit) = crate::storage_gate::permit(path)
+        {
             let (sender, result) = mpsc::channel();
             let target = path.to_path_buf();
             let shown = held.map(|(answer, _)| answer).unwrap_or(false);
             std::thread::spawn(move || {
+                let _permit = permit;
                 let answer = read(&target);
                 let _ = sender.send(answer);
                 // An unchanged answer needs no new frame.

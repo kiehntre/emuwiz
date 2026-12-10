@@ -216,6 +216,9 @@ pub(super) fn candidates_of(games: &[Game]) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = games
         .iter()
         .filter(|g| g.archive.platform_source.as_deref() != Some("manual"))
+        // An installed game's system comes from its installer and its
+        // folder is never read or moved by this check.
+        .filter(|g| !g.is_installed_game())
         .filter_map(|g| {
             let assigned = archivefs_core::canonical_platform_for_alias(&g.platform);
             let assigned = match assigned {
@@ -582,14 +585,26 @@ impl App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        ui.label("Select a folder by adding it as a source in Setup; EmuWiz then identifies every game by its content, shows where each one belongs, and moves only what you approve.");
-        ui.small(READ_ONLY_NOTE);
-        ui.small("Results: Confirmed = the game's SHA-1 is in a catalogue for that system. Platform confirmed = a calibrated content check establishes the system, though not the exact game. Probable = only the file structure suggests a system. Ambiguous = the evidence disagrees. Unknown = nothing matched any system. A file name, extension or folder alone is never evidence, and no catalogue match never means \"unknown system\".");
-        ui.small(KNOWN_LIMITS);
+        // The Manage Library hub of task cards stays one click away.
+        if ui
+            .link("More library tasks")
+            .on_hover_text("The Manage Library hub: every library task in one place.")
+            .clicked()
+        {
+            self.go(super::routes::Route::Section(
+                super::routes::Section::OrganisationFamily,
+            ));
+        }
+        crate::ui::page_kit::advanced_section(ui, "organise-explained", |ui| {
+            ui.label("Select a folder by adding it as a source in Setup; EmuWiz then identifies every game by its content, shows where each one belongs, and moves only what you approve.");
+            ui.small(READ_ONLY_NOTE);
+            ui.small("Results: Confirmed = the game's SHA-1 is in a catalogue for that system. Platform confirmed = a calibrated content check establishes the system, though not the exact game. Probable = only the file structure suggests a system. Ambiguous = the evidence disagrees. Unknown = nothing matched any system. A file name, extension or folder alone is never evidence, and no catalogue match never means \"unknown system\".");
+            ui.small(KNOWN_LIMITS);
+        });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let label = if !self.folder_check.ran {
-                "1. Identify my games"
+                "Identify my games"
             } else if self.folder_check.has_more() {
                 "Continue identifying"
             } else {
@@ -611,7 +626,8 @@ impl App {
         });
         let mut auto = self.folder_check.preferences.auto_organise_confirmed;
         if ui
-            .checkbox(&mut auto, "Automatically organise newly confirmed games after each check (off unless you switch it on; Probable, Ambiguous and Unknown games are never moved automatically)")
+            .checkbox(&mut auto, "Organise newly confirmed games automatically")
+            .on_hover_text("Off unless you switch it on. Probable, Ambiguous and Unknown games are never moved automatically.")
             .changed()
         {
             self.folder_check.preferences.auto_organise_confirmed = auto;
@@ -805,19 +821,24 @@ impl App {
         let organise = &mut self.folder_check.organise;
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong("Organise my games");
+
             match &organise.phase {
                 Phase::Idle | Phase::Failed(_) | Phase::Done(_) => {
-                    ui.label(format!(
-                        "{} confirmed game(s) are outside their system's folder; {} game(s) you assigned yourself are outside theirs; {} unknown.",
-                        movable.len(),
-                        chosen.len(),
-                        unknown.len()
-                    ));
-                    ui.checkbox(&mut organise.include_unknown, "Also move unknown games to Unnamed/Unknown (their original location is journalled, and Recheck can still find their system later)");
-                    ui.small("Game folders (such as PS3 disc folders found by their PARAM.SFO layout) and disc sets (a .cue, .gdi or .m3u with its tracks) are included and always move complete.");
+                    ui.horizontal_wrapped(|ui| {
+                        use crate::ui::page_kit::{Chip, status_chip};
+                        status_chip(ui, &format!("{} to move", movable.len()), if movable.is_empty() { Chip::Neutral } else { Chip::Attention });
+                        if !chosen.is_empty() {
+                            status_chip(ui, &format!("{} you assigned", chosen.len()), Chip::Neutral);
+                        }
+                        status_chip(ui, &format!("{} unknown", unknown.len()), Chip::Neutral);
+                    });
+                    ui.checkbox(&mut organise.include_unknown, "Also move unknown games to Unnamed/Unknown")
+                        .on_hover_text("Their original location is journalled, and Recheck can still find their system later.");
+                    crate::ui::page_kit::advanced_section(ui, "organise-included", |ui| {
+                        ui.small("Game folders (such as PS3 disc folders found by their PARAM.SFO layout) and disc sets (a .cue, .gdi or .m3u with its tracks) are included and always move complete.");
+                    });
                     if ui
-                        .add_enabled(!checking && !organise.busy(), egui::Button::new("2. Review and move all confirmed games"))
+                        .add_enabled(!checking && !organise.busy(), egui::Button::new("Review and move"))
                         .clicked()
                     {
                         let unknown = if organise.include_unknown { unknown.clone() } else { Vec::new() };
@@ -907,7 +928,7 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     let total = summary.to_move + summary.to_unknown + folder_moves;
-                    let label = format!("3. Organise {total} game(s)");
+                    let label = format!("Move {total} game(s)");
                     if ui.add_enabled(total > 0, egui::Button::new(label)).clicked() {
                         approve = true;
                     }
