@@ -480,8 +480,15 @@ fn recognise_listed(name: &str) -> CatalogueRecognition {
         extras.push("unofficial dumps".to_string());
     }
     let (system, labels) = split_labels(rest);
+    // No-Intro publishes the ordinary Nintendo DS game list as two sets that
+    // differ only in how the cartridge image is stored: "(Decrypted)" and
+    // "(Encrypted)". For this one system they name the ordinary list. DSi,
+    // Download Play and every other system keep these labels as extras.
+    let ds_dump_form = system == "Nintendo - Nintendo DS";
     for label in &labels {
-        if FORMAT_LABELS.contains(label) {
+        if FORMAT_LABELS.contains(label)
+            || (ds_dump_form && matches!(*label, "Decrypted" | "Encrypted"))
+        {
             continue;
         }
         let plain = EXTRA_LABELS

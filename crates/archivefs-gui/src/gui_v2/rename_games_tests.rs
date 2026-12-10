@@ -216,6 +216,33 @@ fn rename_games_apply_emits_apply_only_for_selected_verified_rows() {
     assert!(!state.rename_is_selected("/roms/snes/guess.sfc"));
 }
 
+#[test]
+fn rename_games_select_all_works_from_nothing_selected() {
+    let ctx = egui::Context::default();
+    let mut state = previewed_state();
+    let mut page = RenameGamesUi::default();
+    click(&ctx, &mut state, &mut page, "Select none");
+    assert_eq!(state.rename_selected_count(), 0);
+    // Apply waits for a selection, Select all does not.
+    click(&ctx, &mut state, &mut page, "Select all");
+    assert_eq!(state.rename_selected_count(), 2, "both verified rows");
+}
+
+#[test]
+fn rename_games_bulk_select_writes_the_approvals_once() {
+    let mut state = previewed_state();
+    let before = state.approval_writes;
+    state.rename_select_all(false);
+    assert_eq!(state.rename_selected_count(), 0);
+    assert_eq!(state.approval_writes - before, 1, "Select none: one write");
+    state.rename_select_all(true);
+    assert_eq!(state.rename_selected_count(), 2);
+    assert_eq!(state.approval_writes - before, 2, "Select all: one more");
+    // Nothing changed, nothing written.
+    state.rename_select_all(true);
+    assert_eq!(state.approval_writes - before, 2);
+}
+
 fn applied_transaction() -> RenameTransaction {
     let entry = |name: &str, renamed: &str| TransactionEntry {
         source_path: PathBuf::from(format!("/roms/snes/{name}")),
