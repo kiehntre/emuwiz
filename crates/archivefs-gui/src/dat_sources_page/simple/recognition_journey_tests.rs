@@ -600,3 +600,66 @@ fn undo_leaves_a_system_changed_since_as_unrecorded_in_the_page_too() {
     assert_eq!(draft.platform_provenance(), PlatformProvenance::Unrecorded);
     assert_eq!(state.draft.get("src-b").unwrap().platform, None);
 }
+
+fn mame_setup(root: &Path) -> PathBuf {
+    let mut registry = DatSourceRegistry::new();
+    let path = root.join("mame.dat");
+    std::fs::write(
+        &path,
+        r#"<?xml version="1.0"?><mame build="0.174"><machine name="pacman"><rom name="a.bin" size="4" crc="d87f7e0c"/></machine></mame>"#,
+    )
+    .unwrap();
+    registry
+        .add(DatSourceEntry::new(
+            "mame-1".to_string(),
+            "MAME 0.174 Arcade".to_string(),
+            path,
+            DatSourceKind::File,
+        ))
+        .unwrap();
+    let config = root.join("dat_sources.toml");
+    save_dat_sources_config_to(&config, &registry.to_config()).unwrap();
+    config
+}
+
+#[test]
+fn one_guided_step_checks_assigns_arcade_and_keeps_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = mame_setup(dir.path());
+    let mut state = page(dir.path());
+    // Fresh profile: a MAME catalogue is installed but never checked.
+    assert_eq!(
+        super::super::arcade_setup_state(&state.view()),
+        super::super::ArcadeSetupState::NeedsCheck
+    );
+
+    state.apply(DatSourcesPageAction::SetUpArcadeVerification);
+    finish(&mut state);
+
+    // Assigned the Arcade system, journaled with a receipt Undo can use.
+    assert_eq!(
+        saved_platforms(&config),
+        vec![("mame-1".into(), Some("Arcade".into()), true)]
+    );
+    // The check result was saved with it: a fresh page load (a new session)
+    // sees a checked catalogue, not "needs checking".
+    let reloaded = page(dir.path());
+    assert_eq!(
+        super::super::arcade_setup_state(&reloaded.view()),
+        super::super::ArcadeSetupState::Ready
+    );
+    assert!(state.view().recognition.undo.is_some(), "Undo is offered");
+    let text = render(&state.view(), &mut DatSourcesPageUi::default()).join("\n");
+    assert!(text.contains("Arcade catalogues checked and saved"), "{text}");
+}
+
+#[test]
+fn without_any_mame_catalogue_the_state_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path(), CATALOGUES);
+    let state = page(dir.path());
+    assert_eq!(
+        super::super::arcade_setup_state(&state.view()),
+        super::super::ArcadeSetupState::NoCatalogue
+    );
+}
