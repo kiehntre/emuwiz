@@ -25,6 +25,8 @@ pub(super) enum Reply {
     Models(Vec<String>),
     Test(bool, String),
     Capabilities(Vec<(String, Capability)>),
+    /// The answer to a question about a game, or what to tell the person when it could not be answered.
+    Answer(Result<archivefs_core::rosetta_bridge::Answer, String>),
     Systems(Vec<(String, bool, String)>),
     Saved,
     Started(String),
@@ -45,6 +47,11 @@ pub(super) struct Rosetta {
     rx: Receiver<Result<Reply, BridgeError>>,
     pub profiles: Vec<Profile>,
     pub profiles_loaded: bool,
+    /// The question box on the Research Centre: the text, which model, whether a question is out, and the last result.
+    pub question: String,
+    pub ask_profile: String,
+    pub asking: bool,
+    pub answer: Option<Result<archivefs_core::rosetta_bridge::Answer, String>>,
     pub systems: Vec<(String, bool, String)>,
     pub models: Vec<String>,
     pub capabilities: Vec<(String, Capability)>,
@@ -96,6 +103,10 @@ impl Default for Rosetta {
             compare_loaded: false,
             form: Default::default(),
             research: Default::default(),
+            question: String::new(),
+            ask_profile: String::new(),
+            asking: false,
+            answer: None,
         }
     }
 }
@@ -199,6 +210,10 @@ impl Rosetta {
                     if ok { "Connected" } else { "Not connected" }
                 )),
                 Ok(Reply::Capabilities(c)) => self.capabilities = c,
+                Ok(Reply::Answer(a)) => {
+                    self.asking = false;
+                    self.answer = Some(a);
+                }
                 Ok(Reply::Systems(s)) => self.systems = s,
                 Ok(Reply::Saved) => self.profiles_loaded = false,
                 Ok(Reply::Done(what)) => self.note(what),

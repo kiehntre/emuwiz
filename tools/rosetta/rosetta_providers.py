@@ -8,6 +8,7 @@ CONF = os.path.expanduser('~/.config/rosetta-centre')
 PROFILES, KEYS = CONF + '/profiles.json', CONF + '/keys.json'
 DEFAULTS = {'name': '', 'base_url': 'http://127.0.0.1:8080/v1', 'model': '', 'minutes_per_game': 12, 'max_turns': 50,
             'vision': None, 'tools_ok': None}   # vision/tools_ok: result of the last capability check, None = not checked
+class AskError(Exception): pass
 PNG_1PX = base64.b64encode(bytes.fromhex(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a2b30000000049454e44ae426082')).decode()
 
@@ -118,3 +119,32 @@ def capabilities(p):
     if same:
         d[p['name']].update(tools_ok=out['tool calling'][0], vision=out['screenshots (vision)'][0]); _save(PROFILES, d)
     return out
+
+
+ASK_SYSTEM = ('You are the research assistant inside EmuWiz, a game preservation tool. Answer the person\'s question about ONE game using the facts given '
+              'and your general knowledge. Say plainly what is known from the facts, what is general knowledge, and what you are guessing. Findings marked '
+              'as not shown to apply to this exact file are unverified: never present them as true for it. Never invent cheat codes, memory addresses or '
+              'hidden-menu steps; if you do not know, say so and suggest what could be checked. Never tell the person to change a game file. Keep it short and plain.')
+
+def ask(p, question, context):
+    """One grounded question to the chosen model, through the same request point as everything else. Returns {answer, tokens_in, tokens_out, seconds, model}.
+    Raises AskError with a plain-language message (never a key, never a raw traceback)."""
+    if not str(question).strip(): raise AskError('Type a question first.')
+    if not p.get('model'): raise AskError('No model is chosen for this provider. Open AI Providers, press "Find models", pick one and save.')
+    msgs = [{'role': 'system', 'content': ASK_SYSTEM}, {'role': 'user', 'content': context + '\n\nQuestion: ' + str(question).strip()[:2000]}]
+    t = time.time()
+    try: r = chat(p, msgs, max_tokens=1200, temperature=0.4, timeout=240)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403): raise AskError('The server refused the request (HTTP %d). It needs a key, or the key is wrong. Open AI Providers to check it.' % e.code)
+        if e.code == 404: raise AskError('The server does not know this model or address (HTTP 404). Open AI Providers, press "Find models" and pick one that is listed.')
+        raise AskError('The server answered with an error (HTTP %d %s).' % (e.code, e.reason))
+    except urllib.error.URLError as e:
+        raise AskError('Could not reach the model server at %s. Is it running? (%s)' % (p.get('base_url'), redact(str(e.reason), p)[:100]))
+    except (TimeoutError, OSError) as e:
+        raise AskError('The model took too long to answer or the connection dropped (%s). A smaller model, or a shorter question, may help.' % redact(type(e).__name__, p))
+    msg = (r.get('choices') or [{}])[0].get('message', {})
+    text = (msg.get('content') or '').strip()
+    if not text:
+        raise AskError('The model returned an empty answer. Some models spend their whole budget thinking; try another model or ask again more simply.')
+    u = r.get('usage') or {}
+    return {'answer': text, 'tokens_in': u.get('prompt_tokens'), 'tokens_out': u.get('completion_tokens'), 'seconds': round(time.time() - t, 1), 'model': p['model']}

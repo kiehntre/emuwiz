@@ -78,4 +78,55 @@ class CapabilityRecording(unittest.TestCase):
         self.P.capabilities(self.draft(base_url='http://127.0.0.1:8080/v1/'))   # a trailing slash is the same address
         self.assertTrue(self.P.get('home')['tools_ok'])
 
+class Ask(unittest.TestCase):
+    """The grounded question path: facts are built from what is known, errors are plain, and nothing is invented for another file."""
+    def setUp(self):
+        import http.server, threading
+        self.root = tempfile.mkdtemp(prefix='rosetta-ask-test-')
+        shutil.copytree(HERE, self.root + '/tools', ignore=shutil.ignore_patterns('__pycache__'))
+        cat = self.root + '/discoveries/catalogue/megadrive'; os.makedirs(cat)
+        json.dump({'system': 'megadrive', 'game': 'Test Game', 'files': [{'name': 'Test Game (USA).md'}],
+                   'discoveries': [{'title': 'Level select', 'status': 'verified_in_emulator'}]}, open(cat + '/test-game.json', 'w'))
+        json.dump({'system': 'megadrive', 'game': 'Other Game', 'files': [{'name': 'Other Game (Europe).md'}],
+                   'discoveries': [{'title': 'Sound test', 'status': 'unverified_lead'}]}, open(cat + '/other.json', 'w'))
+        outer = self; outer.seen = []; outer.mode = 'ok'
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length', 0)); outer.seen.append(json.loads(self.rfile.read(n)))
+                if outer.mode == '404': self.send_response(404); self.end_headers(); return
+                body = {'choices': [{'message': {'content': '' if outer.mode == 'empty' else 'It has a level select.'}}], 'usage': {'prompt_tokens': 50, 'completion_tokens': 7}}
+                self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(json.dumps(body).encode())
+        self.srv = http.server.HTTPServer(('127.0.0.1', 0), H); self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.env = {'PATH': os.environ['PATH'], 'HOME': self.root + '/home'}
+
+    def tearDown(self): self.srv.shutdown(); shutil.rmtree(self.root, ignore_errors=True)
+
+    def ask(self, model='m', port=None, file_name='Test Game (USA).md', question='What is hidden?'):
+        d = {'profile': {'name': 'p', 'base_url': 'http://127.0.0.1:%d/v1' % (port or self.port), 'model': model}, 'question': question,
+             'game': {'title': 'Test Game', 'platform': 'MegaDrive', 'file_name': file_name, 'system': 'megadrive', 'size': 524288, 'verified': True}}
+        r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'ask'], input=json.dumps(d), capture_output=True, text=True, env=self.env)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_the_answer_is_grounded_in_the_exact_file_and_says_so(self):
+        r = self.ask()
+        self.assertEqual(r['answer'], 'It has a level select.')
+        self.assertEqual(r['grounded']['exact'], 1); self.assertEqual(r['grounded']['same_game'], 0); self.assertTrue(r['grounded']['emulator'])
+        sent = json.dumps(self.seen[-1])
+        self.assertIn('Level select', sent); self.assertIn('Test Game (USA).md', sent); self.assertNotIn('Sound test', sent)
+
+    def test_a_note_for_a_different_file_is_never_offered_as_true_for_this_one(self):
+        r = self.ask(file_name='Test Game (Europe).md')           # same game name, other revision file: not an exact match
+        self.assertEqual(r['grounded']['exact'], 0); self.assertEqual(r['grounded']['same_game'], 1)
+        self.assertIn('NOT shown to apply', json.dumps(self.seen[-1])); self.assertIn('none.', json.dumps(self.seen[-1]))
+
+    def test_plain_failures(self):
+        self.assertIn('No model is chosen', self.ask(model='')['ask_error'])
+        self.assertIn('Type a question', self.ask(question='  ')['ask_error'])
+        self.mode = '404'; self.assertIn('does not know this model', self.ask()['ask_error'])
+        self.mode = 'empty'; self.assertIn('empty answer', self.ask()['ask_error'])
+        self.assertIn('Could not reach the model server', self.ask(port=1)['ask_error'])
+
+
 if __name__ == '__main__': unittest.main()

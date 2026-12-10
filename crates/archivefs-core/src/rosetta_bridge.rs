@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 /// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
 /// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added). Raise it with `BRIDGE_VERSION` whenever a
 /// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
-pub const REQUIRED_HELPER_VERSION: u64 = 3;
+pub const REQUIRED_HELPER_VERSION: u64 = 4;
 
 /// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
@@ -301,6 +301,47 @@ pub struct Capability {
     pub note: String,
 }
 
+/// The game a question is about, as EmuWiz knows it. Nothing here is read from the game file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AskGame {
+    pub title: String,
+    pub platform: String,
+    pub file_name: String,
+    /// The research system id ("megadrive", "snes") or empty when no research tools exist for it.
+    pub system: String,
+    pub size: Option<u64>,
+    /// True only when the game's current catalogue evidence is an exact file match.
+    pub verified: bool,
+}
+
+/// What was used to answer, so the window can say what the answer rests on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Grounding {
+    #[serde(default)]
+    pub exact: u64,
+    #[serde(default)]
+    pub same_game: u64,
+    #[serde(default)]
+    pub emulator: bool,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Answer {
+    pub answer: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub seconds: f64,
+    #[serde(default)]
+    pub tokens_in: Option<u64>,
+    #[serde(default)]
+    pub tokens_out: Option<u64>,
+    #[serde(default)]
+    pub grounded: Grounding,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct JobStatus {
     #[serde(default)]
@@ -503,6 +544,26 @@ impl RosettaBridge {
                     .map_err(|e| BridgeError::Failed(e.to_string()))
             })
             .collect()
+    }
+
+    /// One question about one game, answered by the chosen model from what EmuWiz and the collection know about that exact file.
+    /// A refusal the person can act on (no model, wrong address, server down, empty answer) comes back as `Reported` in plain words.
+    pub fn ask(
+        &self,
+        profile: &Profile,
+        api_key: Option<&str>,
+        question: &str,
+        game: &AskGame,
+    ) -> Result<Answer, BridgeError> {
+        let mut body = Self::form(profile, api_key);
+        body["question"] = json!(question);
+        body["game"] = json!(game);
+        let v = self.call(&["ask"], Some(&body), NETWORK)?;
+        if let Some(message) = v.get("ask_error").and_then(Value::as_str) {
+            return Err(BridgeError::Reported(message.to_string()));
+        }
+        serde_json::from_value(v)
+            .map_err(|e| BridgeError::Failed(format!("unexpected answer to the question: {e}")))
     }
 
     /// Refuses a research helper older than [`REQUIRED_HELPER_VERSION`] (or one that does not report a version at all).

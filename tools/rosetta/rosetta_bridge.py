@@ -8,6 +8,7 @@ Secrets: an API key is only ever read from stdin (never argv, never stdout, neve
   rosetta_bridge.py provider-delete NAME
   rosetta_bridge.py models|test|capabilities        stdin: {"profile": {...}, "api_key": optional}   (unsaved form values are fine)
   rosetta_bridge.py version                         -> {"bridge_version": N}; Blue refuses to start research when N is below what it needs
+  rosetta_bridge.py ask                             stdin: {"profile": {...}, "api_key": optional, "question": text, "game": {title, platform, file_name, system, size, verified}} -> {answer, grounded, ...} or {"ask_error": plain text}
   rosetta_bridge.py systems                         -> which systems have research tools (others: supported=false + reason)
   rosetta_bridge.py job-start                       stdin: job JSON (see rosetta_job.py) -> {"job_id": ...}; starts nothing unless called
   rosetta_bridge.py job-status [JOB_ID]             -> state, progress, new log lines since "--from N"
@@ -18,7 +19,7 @@ import json, os, subprocess, sys, time, fcntl
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import rosetta_providers as P
 import rosetta_systems as RS
-BRIDGE_VERSION = 3   # 3: the supported-systems list comes from rosetta_systems.py (SNES added); raise it whenever that table or a command changes. 2: `job-status --from N` no longer reads N as a job id (the live activity panel was always empty with 1)
+BRIDGE_VERSION = 4   # 4: `ask` (one grounded question about a game, through the same request point). 3: the supported-systems list comes from rosetta_systems.py (SNES added); raise it whenever that table or a command changes. 2: `job-status --from N` no longer reads N as a job id (the live activity panel was always empty with 1)
 ROOT = os.path.dirname(HERE); DIR = ROOT + '/research'; JOBS = DIR + '/centre/jobs'
 STOP, PAUSE, LOCK = DIR + '/STOP', DIR + '/PAUSE', DIR + '/lock'
 SYSTEMS = RS.supported()   # one table (rosetta_systems.py): adding a platform is a table entry, a disassembler and an emulator wrapper
@@ -60,6 +61,15 @@ def main(a):
             caps = P.capabilities(p)
             out({'capabilities': {k: {'ok': v[0], 'note': v[1]} for k, v in caps.items()}})
         except Exception as e: fail(P.redact(f'{type(e).__name__}: {e}', p))
+    if cmd == 'ask':
+        d = read_in(); g = d.get('game') or {}
+        p = form_profile(d)
+        ctx = RS.grounding(g)
+        try: res = P.ask(p, d.get('question', ''), ctx['text'])
+        except P.AskError as e: out({'ask_error': str(e)})
+        except Exception as e: fail(P.redact(f'{type(e).__name__}: {e}', p))
+        res['grounded'] = {k: ctx[k] for k in ('exact', 'same_game', 'emulator', 'verified')}
+        out(res)
     if cmd == 'systems': out({'systems': {k: {'supported': v[0], 'reason': v[1]} for k, v in SYSTEMS.items()}})
     if cmd == 'job-start':
         if running(): fail('research is already running')

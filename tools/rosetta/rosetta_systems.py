@@ -101,3 +101,48 @@ def digest(g):
     lines.append(f'{len(hits)} keyword strings' + (':' if hits else '.'))
     lines += hits[:25]
     return '\n'.join(lines)
+
+
+def _catalogue_notes(system, title, file_name):
+    """What the collection already holds for this game: {'exact': [...], 'same_game': [...]}. A note counts as 'exact' only when it lists
+    this very file name; a note that only names the same game is kept apart and is never presented as true for this file."""
+    out = {'exact': [], 'same_game': []}
+    folder = os.path.join(ROOT, 'discoveries', 'catalogue', system or '_')
+    try: names = sorted(os.listdir(folder))
+    except OSError: return out
+    for n in names[:2000]:
+        if not n.endswith('.json'): continue
+        try:
+            with open(os.path.join(folder, n)) as f: d = json.load(f)
+        except Exception: continue
+        if not isinstance(d, dict) or not d.get('discoveries'): continue
+        files = [x.get('name') for x in d.get('files', []) if isinstance(x, dict)]
+        for item in d['discoveries'][:20]:
+            if not isinstance(item, dict): continue
+            line = '%s [%s]' % (str(item.get('title') or item.get('name') or 'finding')[:120], str(item.get('status') or 'not verified')[:40])
+            if file_name and file_name in files: out['exact'].append(line)
+            elif title and str(d.get('game', '')).strip().lower() == title.strip().lower(): out['same_game'].append(line)
+    return out
+
+
+def grounding(game):
+    """The facts a question about one game is answered from, and a plain summary of them for the window.
+    game: {title, platform, file_name, system (research id or ''), size, verified (bool)} from EmuWiz. Nothing is read from the game file itself."""
+    title, plat, fname = game.get('title', ''), game.get('platform', ''), game.get('file_name', '')
+    system = game.get('system') or ''
+    lines = ['Game: %s' % title, 'System: %s' % (plat or 'unknown'), 'File: %s' % (fname or 'unknown')]
+    if game.get('size'): lines.append('File size: %s bytes' % game['size'])
+    lines.append('Identity: %s' % ('verified against a catalogue (exact file match)' if game.get('verified') else 'not verified against a catalogue; treat the title as a label only'))
+    notes = _catalogue_notes(system, title, fname)
+    if notes['exact']: lines.append('Findings recorded for this exact file:\n- ' + '\n- '.join(notes['exact']))
+    else: lines.append('Findings recorded for this exact file: none.')
+    if notes['same_game']: lines.append('Findings recorded for the same game name but NOT shown to apply to this file (unverified here):\n- ' + '\n- '.join(notes['same_game']))
+    emu = None
+    if system in PROFILES:
+        pr = PROFILES[system]
+        emu = 'Research tools exist for this system: %s CPU, run in a disposable emulator session on a copy of the file.' % pr['cpu']
+    else:
+        emu = 'No research tools are wired in for this system yet, so nothing can be tested in an emulator here.'
+    lines.append(emu)
+    return {'text': '\n'.join(lines), 'exact': len(notes['exact']), 'same_game': len(notes['same_game']), 'emulator': system in PROFILES,
+            'verified': bool(game.get('verified'))}

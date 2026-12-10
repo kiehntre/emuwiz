@@ -145,12 +145,186 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.research_ask(ui, &ctx);
                 self.research_options(ui, &ctx);
                 self.research_games(ui);
                 self.research_controls(ui, &ctx);
                 self.research_activity(ui);
                 self.research_compare(ui, &ctx);
             });
+    }
+
+    /// Sends the question in the box about the first ticked game to the chosen model. Does nothing when there is no game, model or text.
+    pub(super) fn send_question(&mut self, ctx: &egui::Context) {
+        let library = self.library.clone();
+        let r = &mut self.rosetta;
+        let Some(g) = r
+            .research
+            .chosen_games
+            .iter()
+            .find_map(|id| library.games.iter().find(|g| g.archive.id == *id))
+        else {
+            return;
+        };
+        let Some(profile) = r
+            .profiles
+            .iter()
+            .find(|p| p.name == r.ask_profile && !p.model.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        let question = r.question.trim().to_string();
+        if question.is_empty() || r.asking {
+            return;
+        }
+        let about = archivefs_core::rosetta_bridge::AskGame {
+            title: g.title.clone(),
+            platform: g.platform.clone(),
+            file_name: g
+                .archive
+                .absolute_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            system: research_system_of(g).unwrap_or_default().to_string(),
+            size: g.archive.size_bytes,
+            verified: g.dat_exact.is_some(),
+        };
+        r.asking = true;
+        r.answer = None;
+        r.spawn(ctx, move |b| {
+            Ok(Reply::Answer(
+                b.ask(&profile, None, &question, &about)
+                    .map_err(|e| e.to_string()),
+            ))
+        });
+    }
+
+    /// Ask one question about the ticked game. The answer rests on the game's identity, what the collection already holds for that
+    /// exact file, and the emulator tools that exist for its system: the line under the answer says which of these were used.
+    fn research_ask(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        kit::section_title(ui, "Ask about a game");
+        let library = self.library.clone();
+        let game = self
+            .rosetta
+            .research
+            .chosen_games
+            .iter()
+            .find_map(|id| library.games.iter().find(|g| g.archive.id == *id));
+        let usable: Vec<archivefs_core::rosetta_bridge::Profile> = self
+            .rosetta
+            .profiles
+            .iter()
+            .filter(|p| !p.model.is_empty())
+            .cloned()
+            .collect();
+        let r = &mut self.rosetta;
+        match game {
+            Some(g) => {
+                ui.horizontal_wrapped(|ui| {
+                    wrapped(
+                        ui,
+                        format!("About: {} ({})", g.title, g.platform),
+                        kit::BODY,
+                    );
+                    if g.dat_exact.is_some() {
+                        kit::status_chip(ui, "Exact catalogue match", Chip::Good);
+                    } else {
+                        kit::status_chip(ui, "Not verified", Chip::Attention);
+                    }
+                });
+            }
+            None => wrapped(
+                ui,
+                "Tick a game in step 3 below, or press Investigate with ROSETTA on a game's page, to ask about it.",
+                kit::BODY,
+            ),
+        }
+        if usable.is_empty() {
+            wrapped(
+                ui,
+                "Asking needs an AI model with a model chosen. Set one up under Settings, AI Providers.",
+                kit::BODY,
+            );
+        } else {
+            if !usable.iter().any(|p| p.name == r.ask_profile) {
+                r.ask_profile = usable[0].name.clone();
+            }
+            ui.horizontal_wrapped(|ui| {
+                wrapped(ui, "Model:", kit::BODY);
+                for p in &usable {
+                    ui.selectable_value(
+                        &mut r.ask_profile,
+                        p.name.clone(),
+                        egui::RichText::new(format!("{} ({})", p.name, p.model)).size(kit::BODY),
+                    );
+                }
+            });
+        }
+        ui.add(
+            egui::TextEdit::multiline(&mut r.question)
+                .hint_text("For example: does this game have a debug menu or any hidden features?")
+                .desired_rows(2)
+                .desired_width(f32::INFINITY),
+        );
+        let ready = game.is_some()
+            && !usable.is_empty()
+            && !r.question.trim().is_empty()
+            && !r.asking
+            && r.bridge.is_ok();
+        let asked = ui.add_enabled(ready, egui::Button::new("Ask")).clicked();
+        if asked {
+            self.send_question(ctx);
+        }
+        let r = &mut self.rosetta;
+        if r.asking {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                wrapped(
+                    ui,
+                    "Waiting for the model. A local model can take a minute.",
+                    kit::SMALL,
+                );
+            });
+        }
+        match &r.answer {
+            Some(Ok(a)) => {
+                kit::card_frame(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&a.answer).size(kit::BODY))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
+                let g = &a.grounded;
+                wrapped(
+                    ui,
+                    format!(
+                        "Based on: the game's identity ({}); {} finding(s) recorded for this exact file; {} for the same game name only (not applied); emulator tools for this system: {}. Model {} answered in {:.0}s. Nothing was changed.",
+                        if g.verified {
+                            "exact catalogue match"
+                        } else {
+                            "not verified"
+                        },
+                        g.exact,
+                        g.same_game,
+                        if g.emulator { "yes" } else { "none yet" },
+                        a.model,
+                        a.seconds
+                    ),
+                    kit::SMALL,
+                );
+            }
+            Some(Err(message)) => {
+                kit::card_frame(ui, |ui| {
+                    kit::status_chip(ui, "Could not answer", Chip::Attention);
+                    wrapped(ui, message.clone(), kit::BODY);
+                });
+            }
+            None => {}
+        }
+        ui.add_space(kit::GAP);
     }
 
     fn research_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

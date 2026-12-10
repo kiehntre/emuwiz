@@ -29,13 +29,15 @@ providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":true,"reason":""}},"nes":{{"supported":false,"reason":"not yet"}}}}}}';;
 job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-version) echo '{{"bridge_version":3}}';;
+version) echo '{{"bridge_version":4}}';;
+ask) echo "$in" > "{ask}"; case "$in" in *failme*) echo '{{"ask_error":"Could not reach the model server at http://127.0.0.1:8080/v1. Is it running?"}}';; *) echo '{{"answer":"The fake model answers.","model":"m","seconds":2.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; esac;;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
 "#,
             log = dir.join("calls.txt").display(),
             job = dir.join("job.json").display(),
+            ask = dir.join("ask.json").display(),
             status = status
         ),
     )
@@ -176,7 +178,7 @@ fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
     let script = dir.path().join("tools/rosetta_bridge.py");
     let text = std::fs::read_to_string(&script)
         .unwrap()
-        .replace(r#""bridge_version":3"#, r#""bridge_version":1"#);
+        .replace(r#""bridge_version":4"#, r#""bridge_version":1"#);
     std::fs::write(&script, text).unwrap();
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -360,4 +362,101 @@ fn start_sends_the_chosen_system_and_only_its_plain_game_files() {
         !job.contains("Mega Game") && !job.contains("Packed.zip"),
         "{job}"
     );
+}
+
+fn ask_app(dir: &Path, context: &egui::Context) -> super::App {
+    let mut app = fixture(context);
+    app.library = std::sync::Arc::new(super::library::Library::new(vec![library_archive(
+        1,
+        MD,
+        "megadrive_rom",
+        "/library/Comix Zone (USA).md",
+    )]));
+    app.rosetta.bridge = Ok(fake_bridge(dir));
+    app.rosetta.profiles = vec![archivefs_core::rosetta_bridge::Profile {
+        name: "home".into(),
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        model: "m".into(),
+        // the capability test has NOT been passed: asking must not need it
+        tools_ok: None,
+        ..Default::default()
+    }];
+    app.rosetta.profiles_loaded = true;
+    app.rosetta.research.chosen_games.insert(1);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    app
+}
+
+#[test]
+fn a_question_about_the_ticked_game_reaches_the_model_with_the_games_identity_and_the_answer_is_shown()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    app.rosetta.question = "Does it have a debug menu?".into();
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    app.rosetta.ask_profile = "home".into();
+    app.send_question(&context);
+    for _ in 0..6 {
+        settle();
+        frame(&context, &mut app, [1280.0, 1400.0]);
+    }
+    let sent = std::fs::read_to_string(dir.path().join("ask.json")).unwrap();
+    assert!(
+        sent.contains("\"question\":\"Does it have a debug menu?\""),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("\"file_name\":\"Comix Zone (USA).md\""),
+        "{sent}"
+    );
+    assert!(sent.contains("\"system\":\"megadrive\""), "{sent}");
+    assert!(
+        sent.contains("\"verified\":false"),
+        "an unverified game is not sent as verified: {sent}"
+    );
+    let text = shown_text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    assert!(text.contains("The fake model answers."), "{text}");
+    assert!(
+        text.contains("1 finding(s) recorded for this exact file"),
+        "{text}"
+    );
+    assert!(text.contains("Nothing was changed"), "{text}");
+}
+
+#[test]
+fn a_question_that_cannot_be_answered_says_why_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    app.rosetta.question = "failme please".into();
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    app.rosetta.ask_profile = "home".into();
+    app.send_question(&context);
+    for _ in 0..6 {
+        settle();
+        frame(&context, &mut app, [1280.0, 1400.0]);
+    }
+    let text = shown_text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    assert!(text.contains("Could not answer"), "{text}");
+    assert!(text.contains("Could not reach the model server"), "{text}");
+    assert!(!app.rosetta.asking, "the box is usable again");
+}
+
+#[test]
+fn asking_needs_a_game_and_a_model_and_sends_nothing_without_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    app.rosetta.question = "anything".into();
+    app.rosetta.research.chosen_games.clear();
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    app.send_question(&context);
+    assert!(!app.rosetta.asking);
+    app.rosetta.research.chosen_games.insert(1);
+    app.rosetta.profiles[0].model.clear();
+    app.send_question(&context);
+    assert!(!app.rosetta.asking);
+    settle();
+    assert!(!dir.path().join("ask.json").exists());
 }
