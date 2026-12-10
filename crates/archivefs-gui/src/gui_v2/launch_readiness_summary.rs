@@ -2206,7 +2206,7 @@ pub(crate) mod tests {
     }
 
     fn arcade_plan(kind: LaunchBlockerKind) -> LaunchReadinessInput {
-        let blocked = candidate(
+        let mut blocked = candidate(
             LaunchReadiness::Blocked,
             FirmwareReadiness::NotRequired,
             vec![LaunchBlocker::new(kind, "fixture")],
@@ -2214,6 +2214,13 @@ pub(crate) mod tests {
             CandidatePreference::Undetermined,
             Some("/roms/arcade/pacman.zip"),
         );
+        // A real arcade candidate launches through standalone MAME; the
+        // central diagnosis reads the reason from that adapter.
+        blocked.target = LaunchTarget::Standalone {
+            adapter_id: "mame",
+            profile_id: "default".into(),
+            profile_path: None,
+        };
         let mut input = plan(vec![blocked]);
         if let LaunchReadinessInput::Plan { plan, .. } = &mut input {
             plan.platform_id = Some("Arcade".into());
