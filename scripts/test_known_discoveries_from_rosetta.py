@@ -161,5 +161,17 @@ class Convert(unittest.TestCase):
         self.assertEqual(out.read_text(), "keep")
 
 
+class LaunchHashTests(unittest.TestCase):
+    def test_hash_is_inherited_only_from_the_same_row_and_conflicts_are_refused(self):
+        mod = conv
+        a, b = "a" * 40, "b" * 40
+        base = {"core": "x_libretro"}
+        self.assertEqual(mod.launch_with_own_hash({"rom_sha1": a, "launch": dict(base)})["rom_sha1"], a)
+        self.assertEqual(mod.launch_with_own_hash({"rom_sha1": a, "launch": dict(base, rom_sha1=a.upper())})["rom_sha1"].lower(), a)
+        self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": a, "launch": dict(base, rom_sha1=b)}))
+        self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": "abcd1234", "launch": dict(base)}).get("rom_sha1"))
+        self.assertIsNone(mod.launch_with_own_hash({"rom_sha1": a}))
+
+
 if __name__ == "__main__":
     unittest.main()

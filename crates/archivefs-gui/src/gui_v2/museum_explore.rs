@@ -228,6 +228,7 @@ fn passthrough_env() -> Vec<(OsString, OsString)> {
         "XAUTHORITY",
         "PATH",
         "LANG",
+        "EMUWIZ_EXPLORE_NO_INPUT",
     ]
     .into_iter()
     .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))

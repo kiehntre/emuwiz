@@ -387,6 +387,11 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
         let _ = std::fs::create_dir_all(&path);
         env.push((key.into(), path.into_os_string()));
     }
+    let no_input = request
+        .passthrough_env
+        .iter()
+        .any(|(k, _)| k == "EMUWIZ_EXPLORE_NO_INPUT");
+    env.retain(|(k, _)| k != "EMUWIZ_EXPLORE_NO_INPUT");
     let mut args: Vec<OsString> = Vec::new();
     let program = match &request.runner {
         Runner::Native { program } => program.clone(),
@@ -398,13 +403,18 @@ pub fn prepare(request: &ResearchRequest<'_>) -> Result<Prepared, Refusal> {
                 format!("--filesystem={}", scratch.display()),
                 "--nodevice=all".into(),
                 "--device=dri".into(),
-                "--device=input".into(),
                 "--unshare=network".into(),
                 "--nosocket=session-bus".into(),
                 format!("--env=HOME={}", home.display()),
                 "org.libretro.RetroArch".into(),
             ] {
                 args.push(a.into());
+            }
+            // Controllers are shared unless the caller asks for a session
+            // with no input devices (a test run beside a live controller).
+            if !no_input {
+                let at = args.len() - 1;
+                args.insert(at, "--device=input".into());
             }
             program.clone()
         }
