@@ -470,18 +470,29 @@ fn bin_is_accepted_in_a_zip_only_for_atari_2600_and_a26_is_unchanged() {
         inspect(&zip, "Atari2600").verified_value(IdentityKind::LooseRomSha256),
         Some(sha(&odd).as_str())
     );
-    // A loose .bin stays unsupported: the extension alone is ambiguous.
+    // A loose .bin is accepted for Atari 2600 only (real collections hold their
+    // games as .bin and Stella documents it), still needing exact platform
+    // evidence plus the size and other-system checks; for every other
+    // cartridge system the extension alone stays unsupported.
     let loose = dir.path().join("loose.bin");
     fs::write(&loose, &rom).unwrap();
-    assert!(
-        inspect(&loose, "Atari2600")
-            .verified_value(IdentityKind::LooseRomSha256)
-            .is_none()
+    assert_eq!(
+        inspect(&loose, "Atari2600").verified_value(IdentityKind::LooseRomSha256),
+        Some(sha(&rom).as_str())
     );
     assert_eq!(
         supported_loose_rom_format(Path::new("g.bin"), IdentityPlatform::Atari2600),
-        None
+        Some("bin")
     );
+    for other in [
+        IdentityPlatform::Atari5200,
+        IdentityPlatform::Atari7800,
+        IdentityPlatform::MasterSystem,
+        IdentityPlatform::Atari8Bit,
+    ] {
+        assert_eq!(supported_loose_rom_format(Path::new("g.bin"), other), None);
+        assert_eq!(supported_loose_rom_format(Path::new("g.rom"), other), None);
+    }
     assert_eq!(
         supported_zip_member_rom_format(Path::new("g.BIN"), IdentityPlatform::Atari2600),
         Some("bin")
