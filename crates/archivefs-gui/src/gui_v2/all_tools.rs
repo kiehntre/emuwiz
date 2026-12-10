@@ -146,6 +146,33 @@ pub(super) fn groups() -> Vec<ToolGroup> {
     games.tools.insert(
         0,
         Tool {
+            route: Route::Tool(ToolPage::WhatsNew),
+            title: ToolPage::WhatsNew.title(),
+            purpose: ToolPage::WhatsNew.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        1,
+        Tool {
+            route: Route::Tool(ToolPage::RecentlyPlayed),
+            title: ToolPage::RecentlyPlayed.title(),
+            purpose: ToolPage::RecentlyPlayed.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        2,
+        Tool {
+            route: Route::Tool(ToolPage::ModsPatches),
+            title: ToolPage::ModsPatches.title(),
+            purpose: ToolPage::ModsPatches.purpose(),
+            safety: ToolSafety::LookingOnly,
+        },
+    );
+    games.tools.insert(
+        3,
+        Tool {
             route: Route::BrowsePlay,
             title: "Browse & Play",
             purpose: "Browse your games. Select one to see what you can do next.",
@@ -157,8 +184,8 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         &[S::Check, S::DatVerification, S::Dat],
     );
     verification.tools.push(Tool {
-        route: Route::QuickRename,
-        title: "Rename verified games",
+        route: Route::RenameGames,
+        title: "Rename Games",
         purpose: "Rename files to their verified catalogue names after a preview; Undo available.",
         safety: ToolSafety::AsksFirst,
     });
@@ -262,6 +289,12 @@ pub(super) fn groups() -> Vec<ToolGroup> {
         title: ToolPage::ProfileSettings.title(),
         purpose: ToolPage::ProfileSettings.purpose(),
         safety: ToolSafety::LookingOnly,
+    });
+    games.tools.push(Tool {
+        route: Route::Tool(ToolPage::Graphics),
+        title: ToolPage::Graphics.title(),
+        purpose: ToolPage::Graphics.purpose(),
+        safety: ToolSafety::AsksFirst,
     });
     storage.tools.push(Tool {
         route: Route::Tool(ToolPage::OpticalCompare),
@@ -634,7 +667,7 @@ mod tests {
         assert_eq!(routes.len(), total, "a location is listed twice");
         // Browse & Play and Quick Rename are locations without a section.
         assert!(routes.contains(&format!("{:?}", Route::BrowsePlay)));
-        assert!(routes.contains(&format!("{:?}", Route::QuickRename)));
+        assert!(routes.contains(&format!("{:?}", Route::RenameGames)));
     }
 
     #[test]

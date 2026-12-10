@@ -98,6 +98,8 @@ pub(super) struct State {
     pub totals: Totals,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
+    /// The exact technical reason behind `problem`, shown under Advanced.
+    pub problem_details: Option<String>,
     /// The last finished pass left nothing for later.
     pub up_to_date: bool,
     /// The verified library backup taken this session before the first save.
@@ -131,6 +133,7 @@ impl Default for State {
             running: None,
             totals: Totals::default(),
             problem: None,
+            problem_details: None,
             backup_taken: None,
             up_to_date: false,
             waiting_for_other_work: false,
@@ -342,6 +345,7 @@ impl State {
         match result {
             Ok(report) => {
                 self.problem = None;
+                self.problem_details = None;
                 if let Some(backup) = &report.backup_taken {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
@@ -366,13 +370,26 @@ impl State {
                         self.ask(now + AFTER_REFUSAL);
                     }
                     Some(AutoPassHeld::Gate(why)) => {
-                        self.problem = Some(why.clone());
+                        // A reason already in plain words is shown as it is; the
+                        // operating-system wording is replaced, and kept under
+                        // Advanced.
+                        match gate_plain_text(why) {
+                            Some(plain) => {
+                                self.problem = Some(plain);
+                                self.problem_details = Some(why.clone());
+                            }
+                            None => {
+                                self.problem = Some(why.clone());
+                                self.problem_details = None;
+                            }
+                        }
                         self.ask(now + AFTER_REFUSAL);
                     }
                 }
             }
             Err(error) => {
                 self.problem = Some(error);
+                self.problem_details = None;
                 self.ask(now + AFTER_REFUSAL);
             }
         }
@@ -457,8 +474,21 @@ impl State {
             }
             ui.weak(self.status_line());
         });
+        if let Some(details) = &self.problem_details {
+            ui.collapsing("Advanced: technical details", |ui| {
+                ui.label(details);
+            });
+        }
         changed
     }
+}
+
+/// The plain sentence for a closed journal-writer gate. The gate's own wording
+/// names a process and an operating-system error, which belongs under Advanced.
+fn gate_plain_text(why: &str) -> Option<String> {
+    why.contains("cannot inspect running process").then(|| {
+        "EmuWiz cannot check whether another copy of it is running from here (this often happens inside a restricted test sandbox). It is waiting rather than risk your library. Nothing was changed.".to_string()
+    })
 }
 
 fn count(n: usize) -> String {

@@ -413,7 +413,61 @@ pub struct XeniaProfileDiscovery {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct XeniaProfileDiscoveryRoots {
     /// Exact, already-known Xenia Canary directories; never searched for.
+    /// The standard profile folder ([`standard_xenia_configuration_root`])
+    /// is added here by the caller when it exists.
     pub explicit_configuration_roots: Vec<PathBuf>,
+    /// The Xenia program the person chose in Set up emulator (for example an
+    /// AppImage), for a profile folder that holds no program of its own. It
+    /// is the person's choice, never found by name; see
+    /// [`resolve_xenia_launch_binding_with`].
+    pub chosen_executable: Option<PathBuf>,
+}
+
+/// The folder a Linux Xenia Canary keeps its settings in when it is not a
+/// portable folder: `<XDG data home>/Xenia`. Checked against the Xenia Canary
+/// AppImage in an empty scratch home: its first start, with or without a
+/// game, creates this folder and `xenia-canary.config.toml` in it.
+pub const XENIA_STANDARD_PROFILE_FOLDER: &str = "Xenia";
+
+/// The XDG data home Xenia itself would use: an absolute `$XDG_DATA_HOME`,
+/// otherwise `$HOME/.local/share`.
+#[must_use]
+pub fn xenia_data_home_from_environment() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local/share"))
+        })
+}
+
+/// `<data_home>/Xenia` when it is a real folder that already holds Xenia's
+/// own `xenia-canary.config.toml`. Only `stat` is used; nothing is created.
+/// `None` for a Xenia that was never started.
+#[must_use]
+pub fn standard_xenia_configuration_root(data_home: &Path) -> Option<PathBuf> {
+    let root = data_home.join(XENIA_STANDARD_PROFILE_FOLDER);
+    (data_home.is_absolute()
+        && is_real_directory_no_follow(&root).unwrap_or(false)
+        && inspect_marker(&root).is_ok())
+    .then_some(root)
+}
+
+impl XeniaProfileDiscoveryRoots {
+    /// Adds the standard profile folder of `data_home` when it exists (see
+    /// [`standard_xenia_configuration_root`]). Explicit folders are kept.
+    #[must_use]
+    pub fn with_standard_profile(mut self, data_home: Option<&Path>) -> Self {
+        if let Some(root) = data_home.and_then(standard_xenia_configuration_root)
+            && !self.explicit_configuration_roots.contains(&root)
+        {
+            self.explicit_configuration_roots.push(root);
+        }
+        self
+    }
 }
 
 /// Discovers only caller-supplied explicit Xenia Canary directories - see
@@ -722,6 +776,68 @@ fn is_real_directory_no_follow(path: &Path) -> io::Result<bool> {
 pub fn resolve_xenia_launch_binding(
     profile: &XeniaProfile,
 ) -> Result<XeniaLaunchBinding, XeniaLaunchBlocker> {
+    resolve_xenia_launch_binding_with(profile, None)
+}
+
+/// Why `path` cannot be the Xenia program the person chose, or `Ok`. It must
+/// be an absolute path to a regular file, reached without a link in its last
+/// component, marked executable, that starts with the ELF magic (a native
+/// program or an AppImage, which is an ELF file). It is never executed here,
+/// not even to ask its version, and nothing about it is guessed from its
+/// name. Read: `stat` and the first four bytes.
+pub fn validate_chosen_xenia_executable(path: &Path) -> Result<(), XeniaLaunchBlocker> {
+    if !path.is_absolute() {
+        return Err(launch_blocker(
+            XeniaLaunchBlockerKind::ExecutableUnsafe,
+            format!("{} is not an absolute path", path.display()),
+        ));
+    }
+    validate_native_linux_xenia_executable(path)?;
+    let not_a_program = || {
+        launch_blocker(
+            XeniaLaunchBlockerKind::ExecutableUnsafe,
+            format!(
+                "{} is not a Linux program (an ELF executable or an AppImage)",
+                path.display()
+            ),
+        )
+    };
+    let mut magic = [0_u8; 4];
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|_| not_a_program())?
+    };
+    io::Read::read_exact(&mut file, &mut magic).map_err(|_| not_a_program())?;
+    if magic != *b"\x7fELF" {
+        return Err(not_a_program());
+    }
+    Ok(())
+}
+
+/// The data home that makes Xenia use `profile` as its settings folder: the
+/// folder above a profile folder named `Xenia`. `None` for a portable folder
+/// (which Xenia finds beside its own program instead).
+#[must_use]
+pub fn xenia_profile_data_home(profile: &XeniaProfile) -> Option<PathBuf> {
+    let folder = &profile.configuration_path;
+    (folder.file_name() == Some(std::ffi::OsStr::new(XENIA_STANDARD_PROFILE_FOLDER)))
+        .then(|| folder.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
+/// [`resolve_xenia_launch_binding`] with the program the person chose in Set
+/// up emulator. A chosen program is used as it is or refused with its own
+/// reason ([`validate_chosen_xenia_executable`]); it is never silently
+/// replaced by a program found beside the configuration. Without a choice
+/// the profile folder's own native program is the only candidate, as before.
+pub fn resolve_xenia_launch_binding_with(
+    profile: &XeniaProfile,
+    chosen_executable: Option<&Path>,
+) -> Result<XeniaLaunchBinding, XeniaLaunchBlocker> {
     if !profile.eligible {
         return Err(launch_blocker(
             XeniaLaunchBlockerKind::ProfileRootMismatch,
@@ -739,6 +855,25 @@ pub fn resolve_xenia_launch_binding(
             XeniaLaunchBlockerKind::ProfileRootMismatch,
             "Xenia Canary configuration evidence (xenia-canary.config.toml) is no longer present",
         ));
+    }
+    if let Some(chosen) = chosen_executable {
+        // A chosen program is not portable: it keeps its settings in
+        // `<XDG data home>/Xenia`, and it is started with that data home
+        // (see `xenia_profile_data_home`). Any other folder is not its.
+        if xenia_profile_data_home(profile).is_none() {
+            return Err(launch_blocker(
+                XeniaLaunchBlockerKind::ProfileRootMismatch,
+                format!(
+                    "the chosen Xenia program keeps its settings in a folder named \
+                     {XENIA_STANDARD_PROFILE_FOLDER} inside the data folder; {} is not one",
+                    profile.configuration_path.display()
+                ),
+            ));
+        }
+        validate_chosen_xenia_executable(chosen)?;
+        return Ok(XeniaLaunchBinding {
+            executable: chosen.to_path_buf(),
+        });
     }
     let mut valid = Vec::new();
     let mut most_specific_error: Option<XeniaLaunchBlocker> = None;
@@ -852,6 +987,7 @@ mod tests {
         fs::create_dir_all(root.0.join("patches")).unwrap();
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.0.clone()],
+            chosen_executable: None,
         });
         assert_eq!(discovery.profiles.len(), 1);
         let profile = &discovery.profiles[0];
@@ -864,6 +1000,7 @@ mod tests {
         let root = FixtureDir::new("no-marker");
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.0.clone()],
+            chosen_executable: None,
         });
         assert_eq!(discovery.profiles.len(), 1);
         let profile = &discovery.profiles[0];
@@ -880,6 +1017,7 @@ mod tests {
         fs::write(root.0.join(XENIA_CONFIG_MARKER), "").unwrap();
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.0.clone()],
+            chosen_executable: None,
         });
         let profile = &discovery.profiles[0];
         assert!(
@@ -895,6 +1033,7 @@ mod tests {
         let missing = root.0.join("does-not-exist");
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![missing],
+            chosen_executable: None,
         });
         assert_eq!(discovery.profiles.len(), 1);
         assert!(!discovery.profiles[0].eligible);
@@ -915,6 +1054,7 @@ mod tests {
         symlink(&real, root.0.join("patches")).unwrap();
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.0.clone()],
+            chosen_executable: None,
         });
         let profile = &discovery.profiles[0];
         assert!(profile.eligible);
@@ -939,6 +1079,7 @@ mod tests {
         fs::write(root.join(XENIA_CONFIG_MARKER), "").unwrap();
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.to_path_buf()],
+            chosen_executable: None,
         });
         discovery.profiles.into_iter().next().unwrap()
     }
@@ -967,6 +1108,178 @@ mod tests {
         write_executable(&root.0.join("xenia"), b"binary");
         let binding = resolve_xenia_launch_binding(&profile).unwrap();
         assert_eq!(binding.executable, root.0.join("xenia"));
+    }
+
+    /// A profile in the standard place: `<data home>/Xenia` with the marker.
+    #[cfg(unix)]
+    fn standard_profile(data_home: &Path) -> XeniaProfile {
+        let root = data_home.join(XENIA_STANDARD_PROFILE_FOLDER);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(XENIA_CONFIG_MARKER), b"").unwrap();
+        let roots = XeniaProfileDiscoveryRoots::default().with_standard_profile(Some(data_home));
+        assert_eq!(roots.explicit_configuration_roots, vec![root]);
+        let mut discovery = discover_xenia_profiles(&roots);
+        assert_eq!(discovery.profiles.len(), 1);
+        let profile = discovery.profiles.remove(0);
+        assert!(profile.eligible, "{:?}", profile.blockers);
+        profile
+    }
+
+    /// An AppImage is an ELF file; only its first bytes are looked at.
+    #[cfg(unix)]
+    fn write_appimage(path: &Path) {
+        write_executable(path, b"\x7fELF\x02\x01\x01\x00AI\x02 not a real program");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_standard_profile_folder_is_found_only_when_xenia_has_made_it() {
+        let home = FixtureDir::new("standard-found");
+        // Never started: no folder, then a folder without Xenia's own file.
+        assert_eq!(standard_xenia_configuration_root(&home.0), None);
+        let root = home.0.join(XENIA_STANDARD_PROFILE_FOLDER);
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(standard_xenia_configuration_root(&home.0), None);
+        let unchanged = XeniaProfileDiscoveryRoots::default().with_standard_profile(Some(&home.0));
+        assert!(unchanged.explicit_configuration_roots.is_empty());
+        // Started once.
+        fs::write(root.join(XENIA_CONFIG_MARKER), b"").unwrap();
+        assert_eq!(
+            standard_xenia_configuration_root(&home.0),
+            Some(root.clone())
+        );
+        // An explicit folder stays, and the standard one is added once.
+        let explicit = home.0.join("portable");
+        let roots = XeniaProfileDiscoveryRoots {
+            explicit_configuration_roots: vec![explicit.clone()],
+            chosen_executable: None,
+        }
+        .with_standard_profile(Some(&home.0))
+        .with_standard_profile(Some(&home.0));
+        assert_eq!(
+            roots.explicit_configuration_roots,
+            vec![explicit, root.clone()]
+        );
+        // A link in place of the folder or of Xenia's file is not a profile.
+        let other = FixtureDir::new("standard-linked");
+        std::os::unix::fs::symlink(&root, other.0.join(XENIA_STANDARD_PROFILE_FOLDER)).unwrap();
+        assert_eq!(standard_xenia_configuration_root(&other.0), None);
+        assert_eq!(
+            standard_xenia_configuration_root(Path::new("relative")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_appimage_is_the_program_of_the_standard_profile() {
+        let home = FixtureDir::new("chosen-appimage");
+        let profile = standard_profile(&home.0);
+        // The standard folder holds no program, so nothing is bound...
+        assert_eq!(
+            resolve_xenia_launch_binding(&profile).unwrap_err().kind,
+            XeniaLaunchBlockerKind::ExecutableMissing
+        );
+        // ...until the person chooses one.
+        let appimage = home.0.join("Applications-Xenia.AppImage");
+        write_appimage(&appimage);
+        let binding = resolve_xenia_launch_binding_with(&profile, Some(&appimage)).unwrap();
+        assert_eq!(binding.executable, appimage);
+        assert_eq!(xenia_profile_data_home(&profile), Some(home.0.clone()));
+        // The choice is never run or changed by being checked.
+        assert_eq!(
+            fs::read(&appimage).unwrap(),
+            b"\x7fELF\x02\x01\x01\x00AI\x02 not a real program"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_program_that_is_not_one_is_refused_with_the_reason() {
+        let home = FixtureDir::new("chosen-refused");
+        let profile = standard_profile(&home.0);
+        let refusal =
+            |path: &Path| resolve_xenia_launch_binding_with(&profile, Some(path)).unwrap_err();
+        // A folder.
+        let folder = home.0.join("XeniaFolder");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(
+            refusal(&folder).kind,
+            XeniaLaunchBlockerKind::ExecutableUnsafe
+        );
+        // An executable file that is not a Linux program (a script, a .exe).
+        let script = home.0.join("xenia.sh");
+        write_executable(&script, b"#!/bin/sh\nexit 0\n");
+        let error = refusal(&script);
+        assert_eq!(error.kind, XeniaLaunchBlockerKind::ExecutableUnsafe);
+        assert!(
+            error.detail.contains("not a Linux program"),
+            "{}",
+            error.detail
+        );
+        let windows = home.0.join("xenia_canary.exe");
+        write_executable(&windows, b"MZ\x90\x00");
+        assert_eq!(
+            refusal(&windows).kind,
+            XeniaLaunchBlockerKind::ExecutableUnsafe
+        );
+        let short = home.0.join("short");
+        write_executable(&short, b"\x7fE");
+        assert_eq!(
+            refusal(&short).kind,
+            XeniaLaunchBlockerKind::ExecutableUnsafe
+        );
+        // A real program without the executable bit.
+        let plain = home.0.join("Plain.AppImage");
+        write_appimage(&plain);
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            refusal(&plain).kind,
+            XeniaLaunchBlockerKind::ExecutableNotExecutable
+        );
+        // A link to a perfectly good program: the link is refused, not followed.
+        let real = home.0.join("Real.AppImage");
+        write_appimage(&real);
+        let link = home.0.join("Link.AppImage");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = refusal(&link);
+        assert_eq!(error.kind, XeniaLaunchBlockerKind::ExecutableUnsafe);
+        assert!(error.detail.contains("symlink"), "{}", error.detail);
+        // Missing, and not absolute.
+        assert_eq!(
+            refusal(&home.0.join("gone")).kind,
+            XeniaLaunchBlockerKind::ExecutableMissing
+        );
+        assert_eq!(
+            refusal(Path::new("Xenia.AppImage")).kind,
+            XeniaLaunchBlockerKind::ExecutableUnsafe
+        );
+        // A bad choice is never replaced by a program found by name.
+        write_executable(&profile.configuration_path.join("xenia_canary"), b"binary");
+        assert_eq!(
+            refusal(&script).kind,
+            XeniaLaunchBlockerKind::ExecutableUnsafe
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_program_is_not_bound_to_a_folder_it_would_not_use() {
+        // A portable folder (not `<data home>/Xenia`): the chosen program
+        // would keep its settings elsewhere, so it is not bound to this one.
+        let root = FixtureDir::new("chosen-portable");
+        let profile = eligible_profile(&root.0);
+        let appimage = root.0.join("Xenia.AppImage");
+        write_appimage(&appimage);
+        assert_eq!(xenia_profile_data_home(&profile), None);
+        let error = resolve_xenia_launch_binding_with(&profile, Some(&appimage)).unwrap_err();
+        assert_eq!(error.kind, XeniaLaunchBlockerKind::ProfileRootMismatch);
+        // Its own program beside the settings still works without a choice.
+        write_executable(&root.0.join("xenia_canary"), b"binary");
+        assert_eq!(
+            resolve_xenia_launch_binding(&profile).unwrap().executable,
+            root.0.join("xenia_canary")
+        );
     }
 
     #[test]
@@ -1043,6 +1356,7 @@ mod tests {
         // profile ineligible.
         let discovery = discover_xenia_profiles(&XeniaProfileDiscoveryRoots {
             explicit_configuration_roots: vec![root.0.clone()],
+            chosen_executable: None,
         });
         let profile = &discovery.profiles[0];
         assert!(!profile.eligible);

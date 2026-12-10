@@ -99,11 +99,21 @@ pub fn preflight_hatari_launch(
             "selected content path must be absolute",
         ));
     }
-    let content_meta = regular_no_symlink(
-        &request.selected_content_path,
-        HatariLaunchPreflightErrorKind::ContentNotFound,
-        HatariLaunchPreflightErrorKind::ContentIsSymlink,
-    )?;
+    // A disk reached through a library link (the file itself, or a linked
+    // folder above it) is bound to the opened target through the shared link
+    // gate. Hatari never opens it: the session runs on a private copy read
+    // through the same gate. Only the game disk goes through here.
+    let current_content =
+        match crate::launch::linked_content::linked_file_identity(&request.selected_content_path) {
+            Some(linked) => linked.map_err(|detail| {
+                error(HatariLaunchPreflightErrorKind::ContentIsSymlink, detail)
+            })?,
+            None => CapturedFileIdentity::capture(&regular_no_symlink(
+                &request.selected_content_path,
+                HatariLaunchPreflightErrorKind::ContentNotFound,
+                HatariLaunchPreflightErrorKind::ContentIsSymlink,
+            )?),
+        };
     if hatari_media_format(&request.selected_content_path).is_none() {
         return Err(error(
             HatariLaunchPreflightErrorKind::ContentFormatUnsupported,
@@ -111,7 +121,7 @@ pub fn preflight_hatari_launch(
         ));
     }
     if let Some(expected) = request.expected_content_identity
-        && CapturedFileIdentity::capture(&content_meta) != expected
+        && current_content != expected
     {
         return Err(error(
             HatariLaunchPreflightErrorKind::ContentChangedBeforeSpawn,

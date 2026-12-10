@@ -1966,3 +1966,69 @@ fn real_copies_load() {
     }
     assert!(!library.entries.is_empty());
 }
+
+/// The real header of a PCSX2 v2.6.3 state: method 93 (zstd), 40 compressed bytes.
+const PCSX2_V263_FRAME: [u8; 40] = [
+    0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x58, 0xfd, 0x00, 0x00, 0xc8, 0x00, 0x00, 0x55, 0x9a, 0x76, 0x32,
+    0x2e, 0x36, 0x2e, 0x33, 0x00, 0x90, 0x59, 0x70, 0x00, 0x00, 0x46, 0x5c, 0x3b, 0x6a, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x0d, 0xc0, 0x04,
+];
+
+#[test]
+fn a_pcsx2_state_names_the_version_that_made_it_and_the_entry_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("SLUS-20915 (AA31B5BF).01.p2s");
+    // A zip whose version record is method 93, as PCSX2 writes it.
+    let record = zstd_member_zip(&PCSX2_V263_FRAME, 36);
+    fs::write(&path, record).unwrap();
+    let info = states::read_state(StateEmulator::Pcsx2, &path).unwrap();
+    assert_eq!(info.made_by.as_deref(), Some("2.6.3"));
+    // A plain record (the older test shape) names no version: no claim made.
+    let plain = dir.path().join("plain.p2s");
+    pcsx2_state(&plain, None);
+    assert_eq!(
+        states::read_state(StateEmulator::Pcsx2, &plain)
+            .unwrap()
+            .made_by,
+        None
+    );
+}
+
+/// One-member zip with the member's raw bytes as given, method 93.
+fn zstd_member_zip(frame: &[u8], uncompressed: u32) -> Vec<u8> {
+    let name = b"PCSX2 Savestate Version.id";
+    let mut out = Vec::new();
+    let crc = 0u32;
+    out.extend(0x0403_4b50u32.to_le_bytes());
+    out.extend([20u8, 0, 0, 8]);
+    out.extend(93u16.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(crc.to_le_bytes());
+    out.extend((frame.len() as u32).to_le_bytes());
+    out.extend(uncompressed.to_le_bytes());
+    out.extend((name.len() as u16).to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out.extend(name);
+    out.extend(frame);
+    let central_at = out.len() as u32;
+    out.extend(0x0201_4b50u32.to_le_bytes());
+    out.extend([20u8, 0, 20, 0, 0, 8]);
+    out.extend(93u16.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(crc.to_le_bytes());
+    out.extend((frame.len() as u32).to_le_bytes());
+    out.extend(uncompressed.to_le_bytes());
+    out.extend((name.len() as u16).to_le_bytes());
+    out.extend([0u8; 12]);
+    out.extend(0u32.to_le_bytes());
+    out.extend(name);
+    let central_len = out.len() as u32 - central_at;
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(1u16.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(central_len.to_le_bytes());
+    out.extend(central_at.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}

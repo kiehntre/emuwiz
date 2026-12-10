@@ -347,8 +347,10 @@ fn an_unverified_single_floppy_plays_through_the_local_media_route() {
     let command = preflight_local(&request, &lab).expect("launchable");
     let mut media = std::ffi::OsString::from("--floppy-drive-0=");
     media.push(&lab.adf);
-    assert_eq!(command.arguments.len(), 2);
+    assert_eq!(command.arguments.len(), 3);
     assert_eq!(command.arguments[1], media);
+    // A library disk is never written: saves go to FS-UAE's own file.
+    assert_eq!(command.arguments[2], "--writable-floppy-images=0");
     assert_eq!(fs::read(&lab.adf).unwrap(), before);
 }
 

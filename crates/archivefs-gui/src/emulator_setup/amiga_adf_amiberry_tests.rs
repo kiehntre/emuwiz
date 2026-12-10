@@ -525,6 +525,87 @@ fn try_anyway_counts_amiberry_only_for_an_adf_tried_as_the_amiga() {
     assert!(unverified_amiberry_inputs(Path::new("/g/a.adf"), "adf-sha1:00").is_none());
 }
 
+/// Owner instruction 19 (2026-12-05): an Amiberry installed only as a
+/// Flatpak is an installation Blue lists for a floppy game. Its settings
+/// folder alone, with the Flatpak itself gone, is not listed. Core's tests
+/// prove the launch itself with a stand-in `flatpak`; here the `flatpak`
+/// program is whatever this machine has, so the listed installation either
+/// carries an offer or says in words that the flatpak program is missing.
+#[test]
+fn an_amiberry_installed_only_as_a_flatpak_is_listed_for_a_floppy_game() {
+    let mut lab = lab("amiga_model = A500", true);
+    lab.roots.explicit_configuration_roots.clear();
+    lab.roots.explicit_executables.clear();
+    let base = std::fs::canonicalize(
+        lab.adf
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap(),
+    )
+    .unwrap();
+    lab.roots.home = base.join("home");
+    lab.roots.xdg_config_home = base.join("xdg-config");
+    lab.roots.xdg_data_home = base.join("xdg-data");
+    let app_id = "com.blitterstudio.amiberry";
+    let settings = lab
+        .roots
+        .home
+        .join(".var/app")
+        .join(app_id)
+        .join("config/amiberry");
+    fs::create_dir_all(settings.join("configs")).unwrap();
+    fs::write(
+        settings.join("configs/A500.uae"),
+        format!(
+            "chipset_compatible=A500\nkickstart_rom_file={}\n",
+            base.join("kick13.rom").display()
+        ),
+    )
+    .unwrap();
+    let key =
+        archivefs_core::launch::unverified_media::platform_media_identity_fresh(&lab.adf, "Amiga")
+            .expect("the unverified lane's own key");
+
+    // The settings folder alone: no program, so nothing is listed.
+    assert!(unverified_amiberry_offers(&lab.adf, &key.game_key, &lab.roots).is_none());
+
+    // The Flatpak itself, installed for this person.
+    let deployed = lab
+        .roots
+        .xdg_data_home
+        .join("flatpak/app")
+        .join(app_id)
+        .join("current/active");
+    fs::create_dir_all(&deployed).unwrap();
+    fs::write(deployed.join("metadata"), "[Application]\n").unwrap();
+    let (profiles, requests, refusals) =
+        unverified_amiberry_offers(&lab.adf, &key.game_key, &lab.roots).expect("listed");
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].adapter_id, "amiberry");
+    assert_eq!(
+        profiles[0].profile_path.as_deref(),
+        Some(settings.as_path())
+    );
+    assert_eq!(requests.len() + refusals.len(), 1);
+    if let Some((_, _, request)) = requests.first() {
+        assert!(profiles[0].eligible);
+        assert_eq!(
+            request.reviewed.request.profile,
+            settings.join("configs/A500.uae")
+        );
+    } else {
+        assert!(!profiles[0].eligible);
+        assert!(
+            refusals[0].reason.contains("flatpak program itself"),
+            "{}",
+            refusals[0].reason
+        );
+    }
+}
+
 /// #773 review B1: drawing the card reads nothing of the ADF on the
 /// interface thread. While the disk's storage has not answered, the local
 /// route's "Try anyway" Amiberry offer is not worked out here (it reads the

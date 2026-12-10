@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Synthetic-fixture tests for known_discoveries_from_rosetta.py (no real data)."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import known_discoveries_from_rosetta as conv  # noqa: E402
+
+CHT = """# ROSETTA discovery file (private)
+# game: Test Game (USA)
+# system: megadrive
+# revision: USA
+# sha1: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+# tested: emulator (Genesis Plus GX)
+# use: press A+B at the title, then Start.
+cheats = 1
+
+cheat0_desc = "Level select"
+cheat0_code = "ABCD-EFGH"
+cheat0_enable = false
+"""
+PASSWORD_TXT = """Mega Drive / Pass Game (USA), MK-1
+SHA-1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+Debug password (verified in an emulator)
+Enter ABCDEF at the password screen.
+"""
+JSON_NOTES = {"format": 1, "system": "ps1", "game": "Disc Game",
+              "revision": {"sha1": "cc" * 20, "name": "SLUS-1"},
+              "discoveries": [{"id": "menu", "reveal": "Debug menu", "tested": "emulator",
+                               "activate": {"kind": "buttons", "steps": ["Pause", "Hold L2", "Up Up Down"]}},
+                              {"id": "idea", "reveal": "Maybe a movie", "activate": {"kind": "buttons", "steps": ["?"]}}]}
+CATALOGUE = """| Exp | System | Game | Revision | Status | Headline | Open leads |
+|---|---|---|---|---|---|---|
+|001|Mega Drive|Test Game|USA 14dd06fc|explored|dev switch by patch|zones 1/3|
+|003|SNES|Parked Game|USA ed1b3038|paused early|partial|all|
+|local|Mega Drive|Cool|Cool (Beta) 9b42bb33|local model, nothing found|0 finding(s), 0 with reproduced screen change|see x|
+"""
+PUBLISHED = {"version": 1, "entries": [
+    {"system": "Atari - Jaguar", "game": "G", "title": "T", "status": "published_untested",
+     "native": {"format": "retroarch_cht", "code": "1:2"}, "category": "level_select"},
+    {"system": "Atari - Jaguar", "game": "G2", "title": "T2", "status": "emulator_tested"},
+    {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Stage select", "status": "documented_not_verified",
+     "activation": "At the opening.", "native": {"format": "button_sequence", "code": "Up, Down"},
+     "source": {"name": "Site", "url": "https://x.example/"}, "applies_to_files": ["N (U).z64"]},
+    {"system": "Nintendo - Nintendo 64", "game": "N", "title": "Lead", "status": "unresolved"}]}
+
+
+class Convert(unittest.TestCase):
+    def build(self):
+        tmp = Path(tempfile.mkdtemp())
+        d = tmp / "discoveries"
+        (d / "megadrive/test/aaaaaaaa").mkdir(parents=True)
+        (d / "megadrive/test/aaaaaaaa/Test Game (USA).cht").write_text(CHT)
+        (d / "megadrive/pass/bbbbbbbb").mkdir(parents=True)
+        (d / "megadrive/pass/bbbbbbbb/pw.txt").write_text(PASSWORD_TXT)
+        (d / "ps1/disc").mkdir(parents=True)
+        (d / "ps1/disc/cccccccc.json").write_text(json.dumps(JSON_NOTES))
+        (d / "export").mkdir()
+        (d / "export/index.json").write_text(json.dumps(PUBLISHED))
+        (tmp / "CATALOGUE.md").write_text(CATALOGUE)
+        return tmp
+
+    def test_every_source_is_read_with_its_tier_and_nothing_is_dropped(self):
+        entries = conv.dedupe(conv.collect(self.build(), self.build() / "discoveries/export/index.json"))
+        by = lambda **kw: [e for e in entries if all(e.get(k) == v for k, v in kw.items())]
+        self.assertEqual(len(by(kind="code", tier="verified")), 1)  # the .cht cheat
+        code = by(kind="code", tier="verified")[0]
+        self.assertFalse(code["enabled_by_default"])
+        self.assertEqual(code["sha1"], "a" * 40)
+        self.assertTrue(by(kind="instruction", game="Test Game (USA)"))  # readable how-to
+        self.assertTrue(any("ABCDEF" in e["text"] for e in by(game="Pass Game (USA)")))  # password
+        buttons = by(kind="button_sequence")
+        self.assertEqual({e["tier"] for e in buttons}, {"verified", "research_note"})  # tested vs idea
+        self.assertTrue(any("Up Up Down" in e["text"] for e in buttons))
+        self.assertEqual(len(by(tier="known_untested")), 1)  # emulator_tested is not an unknown-status leak
+        n64 = by(game="N")
+        self.assertEqual({e["tier"] for e in n64}, {"research_note", "lead"})
+        seq = [e for e in n64 if e["tier"] == "research_note"][0]
+        self.assertIn("Up, Down", seq["text"])  # a button sequence is readable text
+        self.assertNotIn("native", seq)  # never an executable code
+        self.assertEqual(seq["file_name"], "N (U).z64")
+        tiers = {e["game"]: e["tier"] for e in by(kind="note")}
+        self.assertEqual(tiers["Parked Game"], "lead")
+        self.assertEqual(tiers["Test Game"], "research_note")
+        self.assertNotIn("Cool", tiers)  # "nothing found" with 0 findings carries nothing to read
+
+    def test_dedupe_keeps_unique_discoveries_and_drops_only_exact_repeats(self):
+        one = conv.entry("S", "G", "verified", "code", "T", text="x", sha1="a" * 8)
+        two = conv.entry("S", "G", "known_untested", "code", "T", text="x", sha1="a" * 8)
+        other = conv.entry("S", "G", "verified", "code", "T", text="y", sha1="a" * 8)
+        out = conv.dedupe([two, one, other])
+        self.assertEqual(len(out), 2)
+        self.assertEqual({e["text"] for e in out}, {"x", "y"})
+        self.assertEqual([e for e in out if e["text"] == "x"][0]["tier"], "verified")
+
+    def test_it_refuses_to_overwrite_an_existing_output(self):
+        root = self.build()
+        out = root / "out.json"
+        out.write_text("keep")
+        with self.assertRaises(SystemExit):
+            conv.main([str(root), "--output", str(out)])
+        self.assertEqual(out.read_text(), "keep")
+
+
+if __name__ == "__main__":
+    unittest.main()

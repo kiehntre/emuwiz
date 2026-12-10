@@ -24,14 +24,25 @@ fn games() -> Vec<PersistedArchive> {
     ]
 }
 
+/// The status bar along the bottom of the window, with room to spare.
+const STATUS_BAR_CLEARANCE: f32 = 64.0;
+
 fn click_text(context: &egui::Context, app: &mut App, size: [f32; 2], label: &str) {
     context.style_mut(|style| style.animation_time = 0.0);
     frame(context, app, size);
     let layout = frame(context, app, size);
     let point = text_bounds(&layout, label)
         .into_iter()
-        .find(|rect| rect.min.y > 64.0)
-        .unwrap_or_else(|| panic!("{label} not on screen: {:?}", text(&layout)))
+        // Below the title bar and above the status bar: a control under the
+        // status bar is painted but its click lands on the bar ("View Activity").
+        .find(|rect| rect.min.y > 64.0 && rect.max.y < size[1] - STATUS_BAR_CLEARANCE)
+        .unwrap_or_else(|| {
+            panic!(
+                "{label} is not clearly on screen at {size:?} (under the status bar or off the page): {:?} in {:?}",
+                text_bounds(&layout, label),
+                text(&layout)
+            )
+        })
         .center();
     for pressed in [true, false] {
         let _ = context.run(
@@ -100,10 +111,12 @@ fn library_verify_games_without_a_system_opens_the_platform_choice() {
     assert_eq!(app.check_platform, None);
     let strings = shown(&context, &mut app, DESKTOP);
     assert!(
-        strings.iter().any(|line| line == "Choose a platform"),
+        strings.iter().any(|line| line == "Identify Games"),
         "{strings:?}"
     );
-    assert!(strings.iter().any(|line| line == "Check SNES"));
+    // The system's own card, with its Identify button; no system is open.
+    assert!(strings.iter().any(|line| line == "SNES"), "{strings:?}");
+    assert!(strings.iter().any(|line| line == "Identify"), "{strings:?}");
     assert!(app.verification_job.is_none());
 }
 
@@ -117,7 +130,8 @@ fn game_details_verify_this_game_opens_the_one_game_check() {
     // inventory, configuration or database when it is painted.
     let game = app.library.game(1).unwrap().clone();
     app.game_dat_check.target = Some(Target::of(&game));
-    click_text(&context, &mut app, [1280.0, 1200.0], "Verify this game");
+    // Tall enough that the button clears the status bar (the page text is larger).
+    click_text(&context, &mut app, [1280.0, 1400.0], "Verify this game");
     assert_eq!(app.router.current, Route::GameCheck(1));
 }
 
@@ -158,7 +172,8 @@ fn a_game_without_a_known_system_goes_to_check_games_first() {
     app.check_platform = Some("SNES".into());
     app.router.current = Route::Game(9);
     panel_pending(&mut app, 9);
-    click_text(&context, &mut app, [1280.0, 1200.0], "Verify this game");
+    // Tall enough that the button clears the status bar (the page text is larger).
+    click_text(&context, &mut app, [1280.0, 1400.0], "Verify this game");
     assert_eq!(app.router.current, Route::Section(Section::Check));
     assert_eq!(app.check_platform, None);
     assert!(app.verification_job.is_none());
@@ -204,4 +219,43 @@ fn a_missing_catalogue_is_explained_and_links_dat_management() {
     }
     assert!(!painted.contains("Verified"), "{painted}");
     assert!(action.is_none());
+}
+
+#[test]
+fn the_game_page_scrolls_so_verify_this_game_clears_the_status_bar() {
+    // At 1280x1200 the button first sits under the bottom status bar. The page
+    // must scroll so that, at the end, every control is clear of the bar and
+    // can be clicked: nothing may stay unreachable beneath it.
+    use super::page_reachability::wheel_gesture;
+    let context = egui::Context::default();
+    context.style_mut(|style| style.animation_time = 0.0);
+    let size = [1280.0, 1200.0];
+    let mut app = blue_app(&context, vec![archive(9, "Mystery", None)]);
+    app.router.current = Route::Game(9);
+    panel_pending(&mut app, 9);
+    frame(&context, &mut app, size);
+    wheel_gesture(&context, &mut app, size, 10000.0); // to the top
+    // Scroll down a step at a time, as a person does, and note where the
+    // button sits whenever it is on screen.
+    let mut lowest_clear: Option<f32> = None;
+    let mut seen = false;
+    for _ in 0..60 {
+        let layout = frame(&context, &mut app, size);
+        if let Some(rect) = text_bounds(&layout, "Verify this game")
+            .into_iter()
+            .find(|rect| rect.min.y > 64.0)
+        {
+            seen = true;
+            if rect.max.y < size[1] - STATUS_BAR_CLEARANCE {
+                lowest_clear = Some(rect.max.y);
+                break;
+            }
+        }
+        wheel_gesture(&context, &mut app, size, -120.0);
+    }
+    assert!(seen, "Verify this game never appeared on the Game page");
+    assert!(
+        lowest_clear.is_some(),
+        "no scroll position brings Verify this game clear of the status bar"
+    );
 }

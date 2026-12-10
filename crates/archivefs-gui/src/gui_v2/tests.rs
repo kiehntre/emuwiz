@@ -103,6 +103,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         filter: Filter::default(),
         collections: Default::default(),
         game_rename: Default::default(),
+        rename_games: Default::default(),
         one_per_game: Default::default(),
         filter_generation: 0,
         filter_inflight: false,
@@ -145,6 +146,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         activity_attention_only: false,
         reconcile: Default::default(),
         folder_systems: Default::default(),
+        library_folders: Default::default(),
+        identify_games: Default::default(),
         verification: None,
         verification_job: None,
         duplicate_report: None,
@@ -191,7 +194,9 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         finder_leave: None,
         native_workflows: None,
         game_cheats: Default::default(),
+        cheats_centre: Default::default(),
         environment: None,
+        settings_expand_all: false,
         environment_job: None,
         setup_actions: Default::default(),
         welcome_dismissed: false,
@@ -205,6 +210,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         archive_inspector: super::archive_inspector::ArchiveInspectorPageState::default(),
         bezel: super::bezel::BezelPanelState::default(),
         picture_style: super::picture_style::PictureStyleState::default(),
+        ps2_style: super::ps2_style::Ps2StyleState::default(),
         hackhash: super::hackhash::HackHashPageState::default(),
         romm_library: super::romm_library::RommBrowserState::default(),
         romm_library_job: None,
@@ -450,6 +456,26 @@ fn gui_v2_quick_rename_is_a_native_dat_child_route() {
         );
     }
     assert!(!strings.iter().any(|value| value == "Organisation mode"));
+}
+
+#[test]
+fn gui_v2_rename_games_has_its_own_title_and_no_generic_games_header() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.router.current = Route::RenameGames;
+    let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
+    assert!(
+        strings.iter().any(|value| value == "Rename Games"),
+        "{strings:?}"
+    );
+    // The shared section header ("Games" and its tip) would repeat the title.
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value.contains("The full catalogue list")),
+        "{strings:?}"
+    );
 }
 
 #[test]
@@ -1009,8 +1035,8 @@ fn gui_v2_saves_empty_state_explains_read_only_discovery() {
 
     let strings = text(&saves_frame(&context, &mut app, [1280.0, 720.0]));
     for expected in [
-        "Review your saved progress",
-        "Your progress, preserved safely.",
+        // Redesign: the page is titled "Save Centre" (page kit header).
+        "Save Centre",
         "No saves found yet",
         "game saves, memory cards and savestates",
         "Inspection never changes them",
@@ -1053,8 +1079,8 @@ fn gui_v2_saves_populated_state_keeps_save_types_and_game_identity_scanable() {
         "Game save",
         "Savestate",
         "Memory card",
-        "Game identity",
-        "SLUS-20312",
+        // Redesign: the verified serial and "Game identity" line live under
+        // each save's Advanced section (collapsed); the cover/name is shown.
         "Read-only inspection",
         "Open Emulator Setup",
         // Owner 2026-12-06: no Restore here, and the page says why and where.
@@ -1164,11 +1190,7 @@ fn gui_v2_saves_remains_readable_at_narrow_width() {
     app.router.current = Route::Section(Section::Saves);
 
     let strings = text(&saves_frame(&context, &mut app, [620.0, 480.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value == "Review your saved progress")
-    );
+    assert!(strings.iter().any(|value| value == "Save Centre"));
     assert!(!strings.iter().any(|value| value == "Saves & States"));
     assert!(strings.iter().any(|value| value.contains("Savestate")));
     assert!(
@@ -1980,6 +2002,11 @@ fn gui_v2_organisation_each_target_card_routes_to_its_own_destination() {
                 },
                 |context| app.show(context),
             );
+        }
+        if title == "Rename verified games" {
+            // Renaming has its own page now, not a view of Organise & Export.
+            assert_eq!(app.router.current, Route::RenameGames, "{title}");
+            continue;
         }
         assert_eq!(
             app.router.current,
@@ -2903,6 +2930,7 @@ fn gui_v2_settings_explain_beginner_terms_without_removing_advanced_access() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
 
     // Size controls and About lead Settings; guidance remains reachable by scrolling.
     for label in [
@@ -2967,11 +2995,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
-    assert!(
-        strings
-            .iter()
-            .any(|value| value.contains("Choose a platform"))
-    );
+    assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not
     // claim the arcade verification data is ready; it says what to set up.
     assert!(
@@ -2983,7 +3007,7 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     assert!(
         strings
             .iter()
-            .any(|value| value.contains("MAME Arcade verification data not set up yet"))
+            .any(|value| value.contains("Needs a MAME catalogue"))
     );
     assert!(
         !strings
@@ -3691,6 +3715,8 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             simple_shell: false,
             classic_view: false,
             ui_scale: 1.0,
+            nav_pinned: Vec::new(),
+            nav_collapsed: Default::default(),
             collection_sort: Default::default(),
             one_per_game: Default::default(),
             cheat_tracking_dismissed: Default::default(),
@@ -4788,7 +4814,7 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     input_frame(&mut app, vec![key(egui::Key::End)]);
     let last = frame(&context, &mut app, [1024.0, 600.0]);
     assert_eq!(position(&last, "EmuWiz"), Some(sidebar));
-    let final_row = position(&last, "Check System 099").expect("last platform must be reachable");
+    let final_row = position(&last, "System 099").expect("last platform must be reachable");
     assert!(final_row.y < 580.0 && final_row.y > 100.0, "{final_row:?}");
     Arc::make_mut(&mut app.library)
         .platforms
@@ -4797,10 +4823,11 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1024.0, 600.0]);
     app.router.current = Route::Section(Section::Check);
     let restored = frame(&context, &mut app, [1024.0, 600.0]);
-    assert_eq!(position(&restored, "Check System 099"), Some(final_row));
+    assert_eq!(position(&restored, "System 099"), Some(final_row));
     input_frame(&mut app, vec![key(egui::Key::Home)]);
     let home = frame(&context, &mut app, [1024.0, 600.0]);
-    assert!(position(&home, "System 000").unwrap().y < 400.0);
+    // After Home the first system card is on screen (below the page heading).
+    assert!(position(&home, "System 000").unwrap().y < 580.0);
     input_frame(&mut app, vec![key(egui::Key::PageDown)]);
     let paged = frame(&context, &mut app, [1024.0, 600.0]);
     assert_ne!(
@@ -4838,12 +4865,10 @@ fn gui_v2_check_games_scrolls_long_list_and_keeps_sidebar_fixed() {
     frame(&context, &mut app, [1280.0, 820.0]);
     input_frame(&mut app, vec![key(egui::Key::End)]);
     assert!(
-        position(
-            &frame(&context, &mut app, [1024.0, 600.0]),
-            "Check System 099"
-        )
-        .unwrap()
-        .y < 580.0
+        position(&frame(&context, &mut app, [1024.0, 600.0]), "System 099")
+            .unwrap()
+            .y
+            < 580.0
     );
 }
 
@@ -4951,7 +4976,12 @@ fn gui_v2_primary_action_is_visible_without_scrolling() {
         let actions = if section == Section::Setup {
             vec!["Setup & Doctor"]
         } else if section == Section::Check {
-            vec!["Choose a platform"]
+            // Identify Games lists systems as cards; with no library the page
+            // leads with its title and says to add a game folder first.
+            vec![
+                "Identify Games",
+                "Add a game folder first, then come back to identify your games.",
+            ]
         } else if section == Section::Problems {
             vec![
                 "Nothing needs attention right now.",
@@ -7232,6 +7262,7 @@ fn gui_v2_setup_portability_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Keep the actual Settings viewport; each export/preview control must be reachable.
     for expected in [
         "Move your setup to another device",
@@ -7248,6 +7279,7 @@ fn gui_v2_amiga_hdf_storage_is_visible_in_settings() {
     let context = egui::Context::default();
     let mut app = fixture(&context);
     app.router.current = Route::Section(Section::Settings);
+    app.settings_expand_all = true;
     // Rendering only reads the saved choice and free space; it writes nothing.
     for expected in [
         "Amiga hard-disk game copies",
@@ -13269,5 +13301,19 @@ fn museum_card_buttons_are_on_screen_at_1280x720() {
             bounds.iter().any(|rect| rect.max.y <= 720.0),
             "{wanted} is not on screen at 1280x720: {seen:?}"
         );
+    }
+}
+
+#[test]
+fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
+    for size in [[1920.0, 1080.0], [1024.0, 768.0], [620.0, 480.0]] {
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let context = egui::Context::default();
+            context.set_zoom_factor(scale);
+            let mut app = fixture(&context);
+            app.router.current = Route::Section(Section::CheatsMods);
+            frame(&context, &mut app, size);
+            frame(&context, &mut app, size);
+        }
     }
 }

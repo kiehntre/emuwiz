@@ -20,24 +20,33 @@
 //! - It never runs a shell: the process is spawned via
 //!   [`std::process::Command::new`] + `.args(..)` +
 //!   `.current_dir(..)` (see [`crate::launch::process_spawn::spawn_watched_process`]),
-//!   never `sh -c` and never one concatenated command string.
+//!   never `sh -c` and never one concatenated command string. The one
+//!   exception is a linked game folder, whose writable layer is mounted by a
+//!   fixed, constant script before the sandbox; see "A linked game folder" in
+//!   [`crate::launch::dosbox_sandbox`].
 //! - It never performs a fresh `PATH` search for the executable - it
 //!   revalidates the exact path the planner already chose, so discovery and
 //!   execution cannot drift apart.
 //! - It never adds a timeout, kill, relaunch, or "the game booted" claim: a
 //!   successful spawn only means a process started.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::launch::dosbox_autoexec::{DosBoxStartApproval, review_dosbox_game_directory};
 use crate::launch::dosbox_command::{
     DosBoxCommand, DosBoxConfigStatus, DosBoxVariant, build_dosbox_command_plan,
     discover_dosbox_config, resolve_dosbox_native_launch_binding_at,
 };
+use crate::launch::dosbox_folder_copy;
+use crate::launch::dosbox_overlay::{
+    GameOverlay, OverlayStore, RealFolder, changes_replace_reviewed_file,
+};
 use crate::launch::dosbox_sandbox::{
-    BWRAP_PATH, DosBoxHostAccess, DosBoxSandboxError, probe_sandbox, sandboxed_command,
+    BWRAP_PATH, DosBoxHostAccess, DosBoxSandboxError, OverlayMechanism, probe_overlay_mechanism,
+    probe_sandbox, sandboxed_command, sandboxed_overlay_command_by,
 };
 use crate::launch::dosbox_target::DosBoxLaunchIdentity;
+use crate::launch::linked_content::{LaunchContent, resolve_launch_content};
 use crate::launch::process_spawn::{self, WatchedProcess};
 use crate::safe_read::TrustedRoots;
 
@@ -74,6 +83,98 @@ pub struct DosBoxLaunchRequest {
     /// nothing else. Use [`DosBoxHostAccess::from_session_environment`] for a
     /// normal desktop launch.
     pub host_access: DosBoxHostAccess,
+    /// Present when the game folder is linked into the library. Then
+    /// `game_directory` is the real folder the link leads to, which is never
+    /// made writable: DOSBox gets a merged view with the game's own folder of
+    /// changes on top ([`crate::launch::dosbox_overlay`]).
+    pub linked: Option<LinkedDosBoxGame>,
+}
+
+/// A DOS game folder reached through a link, as the shared link gate
+/// resolved it when Play was offered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedDosBoxGame {
+    /// `row` is the game folder's path in the library, `real` the folder it
+    /// really is.
+    pub folder: LaunchContent,
+}
+
+/// Finds the game folder of a library row that is reached through a link: the
+/// row itself or a folder above it (at most
+/// [`crate::launch::dosbox_autoexec::MAX_GAME_DIRECTORY_ASCENT`] up) that the
+/// shared link gate accepts and whose real folder carries a usable
+/// `dosbox.conf`. `Ok(None)` when no link is involved or no such folder is
+/// found; `Err` is a plain reason (the link leads nowhere, or leaves what may
+/// be used). Only reads.
+pub fn locate_linked_dosbox_game(row: &Path) -> Result<Option<LinkedDosBoxGame>, String> {
+    let selected = resolve_launch_content(row)?;
+    if !selected.linked() {
+        return Ok(None);
+    }
+    let mut candidate = row.to_path_buf();
+    let mut content = selected;
+    for _ in 0..=crate::launch::dosbox_autoexec::MAX_GAME_DIRECTORY_ASCENT {
+        if std::fs::symlink_metadata(&content.real).is_ok_and(|metadata| metadata.is_dir())
+            && discover_dosbox_config(&content.real, &TrustedRoots::none()).is_verified()
+        {
+            return Ok(Some(LinkedDosBoxGame { folder: content }));
+        }
+        let Some(parent) = candidate.parent() else {
+            break;
+        };
+        candidate = parent.to_path_buf();
+        content = resolve_launch_content(&candidate)?;
+        if !content.linked() {
+            // Above the link: a single linked file, not a linked game folder.
+            return Err(format!(
+                "{} is a link to one file. A DOS game needs its whole folder: link the folder \
+                 that holds its dosbox.conf instead",
+                row.display()
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// The game's folder of kept changes when it has one already. Read-only:
+/// nothing is created.
+pub fn linked_dosbox_changes(
+    linked: &LinkedDosBoxGame,
+    config_sha256: &str,
+) -> Result<Option<GameOverlay>, String> {
+    let store = OverlayStore::in_data_dir()?;
+    let real = RealFolder::inspect(&linked.folder.real)?;
+    Ok(store.existing(&linked.folder.row, &real, config_sha256))
+}
+
+/// Proves, without touching the game or its kept changes, that this computer
+/// can give `linked` its private writable layer: the whole chain is run once
+/// with `true` over throw-away folders in EmuWiz's data folder, with the real
+/// game folder as the read-only lower layer. `Err` is a plain reason.
+pub fn probe_linked_dosbox(linked: &LinkedDosBoxGame, bwrap: &Path) -> Result<(), String> {
+    probe_linked_dosbox_in(linked, &OverlayStore::in_data_dir()?, bwrap)
+}
+
+pub fn probe_linked_dosbox_in(
+    linked: &LinkedDosBoxGame,
+    store: &OverlayStore,
+    bwrap: &Path,
+) -> Result<(), String> {
+    linked_dosbox_mechanism_in(linked, store, bwrap).map(|_| ())
+}
+
+/// How this computer can give `linked` its private writable layer now:
+/// bubblewrap's own overlay where the installed bubblewrap and the kernel
+/// allow it, else the mount step in front of bubblewrap. Found by trying
+/// each over throw-away folders, never from a system or version name. `Err`
+/// is a plain reason: neither works here.
+pub fn linked_dosbox_mechanism_in(
+    linked: &LinkedDosBoxGame,
+    store: &OverlayStore,
+    bwrap: &Path,
+) -> Result<OverlayMechanism, String> {
+    let probe = store.probe_folders(&linked.folder.real)?;
+    probe_overlay_mechanism(bwrap, &probe.mount).map_err(|error| error.detail().to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -140,6 +241,10 @@ pub enum DosBoxLaunchSpawnError {
 pub enum DosBoxLaunchExecutionError {
     Preflight(DosBoxLaunchPreflightError),
     Spawn(DosBoxLaunchSpawnError),
+    /// A linked game could not be given its private writable layer, or its
+    /// link no longer leads where it did. A plain reason; nothing was started
+    /// and neither the original nor the kept changes were touched.
+    Linked(String),
 }
 
 impl From<DosBoxLaunchPreflightError> for DosBoxLaunchExecutionError {
@@ -343,10 +448,108 @@ pub(crate) fn spawn_dosbox_with_bwrap(
 pub fn preflight_and_launch_dosbox(
     request: &DosBoxLaunchRequest,
 ) -> Result<LaunchedDosBoxProcess, DosBoxLaunchExecutionError> {
-    Ok(spawn_dosbox(
-        preflight_dosbox_launch(request)?,
-        &request.host_access,
-    )?)
+    match &request.linked {
+        None => Ok(spawn_dosbox(
+            preflight_dosbox_launch(request)?,
+            &request.host_access,
+        )?),
+        Some(linked) => {
+            let store = OverlayStore::in_data_dir().map_err(DosBoxLaunchExecutionError::Linked)?;
+            launch_linked_dosbox_in(request, linked, &store, Path::new(BWRAP_PATH))
+        }
+    }
+}
+
+/// A linked game: every check of an ordinary start, on the real folder, and
+/// then, in this order and stopping at the first refusal:
+///
+/// 1. the link is resolved again by the shared link gate and must lead to
+///    exactly what was offered (an unavailable link stops here: nothing is
+///    created, mounted or written, and the kept changes are not opened);
+/// 2. the sandbox is probed, and the way to layer the changes is chosen by
+///    trying each over throw-away folders (bubblewrap's own overlay, then the
+///    mount step);
+/// 3. the game's own layer is found (or brought over, or made);
+/// 4. the kept changes must not replace the reviewed `dosbox.conf` or start
+///    program;
+/// 5. DOSBox starts in the sandbox over the merged view.
+pub(crate) fn launch_linked_dosbox_in(
+    request: &DosBoxLaunchRequest,
+    linked: &LinkedDosBoxGame,
+    store: &OverlayStore,
+    bwrap: &Path,
+) -> Result<LaunchedDosBoxProcess, DosBoxLaunchExecutionError> {
+    let refused = DosBoxLaunchExecutionError::Linked;
+    let now = resolve_launch_content(&linked.folder.row).map_err(|reason| {
+        refused(format!(
+            "the linked game folder {} cannot be used: {reason}",
+            linked.folder.row.display()
+        ))
+    })?;
+    if now != linked.folder || now.real != request.game_directory {
+        return Err(refused(format!(
+            "the linked game folder {} changed or now leads somewhere else; check again",
+            linked.folder.row.display()
+        )));
+    }
+    let command = preflight_dosbox_launch(request)?;
+    probe_sandbox(bwrap).map_err(DosBoxLaunchSpawnError::Sandbox)?;
+    let real = RealFolder::inspect(&now.real).map_err(refused)?;
+    // A game that already has EmuWiz's kept copy of its folder stays on it.
+    let existing = store.existing(&now.row, &real, &request.approval.config_sha256);
+    let kept_copy = existing.as_ref().and_then(dosbox_folder_copy::kept_copy);
+    let mechanism = match &kept_copy {
+        Some(_) => OverlayMechanism::FolderCopy,
+        None => linked_dosbox_mechanism_in(linked, store, bwrap).map_err(|reason| {
+            // Saves that are in a layer are never moved to a copy.
+            if existing.as_ref().is_some_and(GameOverlay::has_changes) {
+                refused(reason)
+            } else {
+                refused(format!(
+                    "{}. {}",
+                    reason.trim_end_matches('.'),
+                    dosbox_folder_copy::HOW_TO
+                ))
+            }
+        })?,
+    };
+    let overlay = store
+        .open(&now.row, &real, &request.approval.config_sha256)
+        .map_err(refused)?;
+    let reviewed = [
+        request.approval.config_path.as_path(),
+        request.approval.start_file.as_path(),
+    ];
+    let mount = match kept_copy {
+        Some(copy) => {
+            if let Some(reason) =
+                dosbox_folder_copy::copy_replaces_reviewed_file(&copy, &real.path, &reviewed)
+            {
+                return Err(refused(reason));
+            }
+            crate::launch::dosbox_overlay::OverlayMount {
+                merged: copy,
+                ..overlay.mount.clone()
+            }
+        }
+        None => {
+            if let Some(reason) = changes_replace_reviewed_file(&overlay, &reviewed) {
+                return Err(refused(reason));
+            }
+            overlay.note_mechanism(mechanism.word()).map_err(refused)?;
+            overlay.mount.clone()
+        }
+    };
+    let prepared =
+        sandboxed_overlay_command_by(&command, &request.host_access, bwrap, &mount, mechanism)
+            .map_err(DosBoxLaunchSpawnError::Sandbox)?;
+    let watched = process_spawn::spawn_watched_process_closing_fds(&prepared)
+        .map_err(DosBoxLaunchSpawnError::Spawn)?;
+    Ok(LaunchedDosBoxProcess {
+        pid: watched.pid,
+        command,
+        watched,
+    })
 }
 
 #[cfg(test)]
