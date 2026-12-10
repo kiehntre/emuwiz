@@ -945,3 +945,41 @@ fn the_library_card_says_the_real_reason_a_game_file_was_refused() {
     });
     assert_eq!(compact(&summary, false).reason, before);
 }
+
+fn mame_candidate(kinds: &[LaunchBlockerKind]) -> LaunchCandidate {
+    let mut candidate = blocked(kinds, None, FirmwareReadiness::NotRequired);
+    candidate.target = LaunchTarget::Standalone {
+        adapter_id: "mame",
+        profile_id: "default".into(),
+        profile_path: None,
+    };
+    candidate
+}
+
+/// Owner directive 2026-12-10: an arcade game whose catalogue is not set up
+/// is never told its file "can't be found"; the finding names the catalogue
+/// and offers the guided setup.
+#[test]
+fn arcade_findings_name_the_catalogue_not_a_missing_file() {
+    let catalogue =
+        super::diagnosis::findings_for(&mame_candidate(&[LaunchBlockerKind::ContentNotResolved]));
+    assert_eq!(catalogue[0].title, "A MAME catalogue needs setting up");
+    assert_eq!(
+        catalogue[0].fix,
+        Some(ReadinessAction::SetUpArcadeVerification)
+    );
+    let unverified = super::diagnosis::findings_for(&mame_candidate(&[
+        LaunchBlockerKind::MameSetVerdictUnavailable,
+    ]));
+    assert_eq!(unverified[0].title, "This arcade game is not verified yet");
+    let incomplete =
+        super::diagnosis::findings_for(&mame_candidate(&[LaunchBlockerKind::MameSetIncomplete]));
+    assert_eq!(incomplete[0].cause, Cause::ArcadeSetIncomplete);
+    // Other emulators keep the file wording.
+    let other = super::diagnosis::findings_for(&blocked(
+        &[LaunchBlockerKind::ContentNotResolved],
+        None,
+        FirmwareReadiness::NotRequired,
+    ));
+    assert_eq!(other[0].cause, Cause::GameFileUnavailable);
+}
