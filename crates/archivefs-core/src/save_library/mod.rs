@@ -528,7 +528,7 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
         if !fs::metadata(&profile.root).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        match profile_folders(profile, &mut library, guard) {
+        match profile_folders(profile, &mut *library, guard) {
             Ok(folders) => {
                 for (folder, states, chosen) in folders {
                     let what = if states {
@@ -621,6 +621,7 @@ fn search(roots: &SearchRoots, library: &mut SaveLibrary) -> Search {
             }
         }
     }
+    drop(allowed);
     Search {
         found,
         state_folders,
@@ -650,6 +651,7 @@ pub fn load(roots: &SearchRoots) -> SaveLibrary {
     for (emulator, folder) in state_folders {
         read_states(emulator, &folder, &mut seen, &mut library, &allowed);
     }
+    drop(allowed);
     for (path, storage, because) in refused_now.into_inner() {
         if !library.skipped.iter().any(|known| known.path == path) {
             library.skipped.push(SkippedFolder {
