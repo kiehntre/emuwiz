@@ -299,50 +299,6 @@ impl App {
     }
 }
 
-#[cfg(test)]
-mod integration_tests {
-    use super::*;
-    use crate::gui_v2::{Route, all_tools, tests};
-
-    #[test]
-    fn promotion_routes_remain_reachable_without_authorizing_mutation() {
-        let context = egui::Context::default();
-        let mut app = tests::fixture(&context);
-        let tools: Vec<_> = all_tools::groups()
-            .into_iter()
-            .flat_map(|group| group.tools)
-            .collect();
-        for page in [
-            ToolPage::SourceImpact,
-            ToolPage::PatchPackagePreview,
-            ToolPage::ProfileSettings,
-            ToolPage::WhdloadOptions,
-            ToolPage::OpticalCompare,
-        ] {
-            let route = Route::Tool(page);
-            assert_eq!(tools.iter().filter(|tool| tool.route == route).count(), 1);
-            assert!(ToolPage::ALL.contains(&page));
-            assert_eq!(
-                tools
-                    .iter()
-                    .find(|tool| tool.route == route)
-                    .unwrap()
-                    .safety,
-                all_tools::ToolSafety::LookingOnly
-            );
-            app.go(route.clone());
-            let output = tests::frame(&context, &mut app, [1280.0, 900.0]);
-            assert_eq!(app.router.current, route);
-            assert!(tests::page_reachability::visible_text(
-                &output,
-                page.title()
-            ));
-            app.back();
-            assert_eq!(app.router.current, Route::Home);
-        }
-    }
-}
-
 impl ToolPage {
     /// Tools that work on a game's saves, cheats or options: they show which
     /// game the person came from instead of asking again.
@@ -388,6 +344,50 @@ impl App {
         }
         if forget {
             self.active_game = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use crate::gui_v2::{Route, all_tools, tests};
+
+    #[test]
+    fn promotion_routes_remain_reachable_without_authorizing_mutation() {
+        let context = egui::Context::default();
+        let mut app = tests::fixture(&context);
+        let tools: Vec<_> = all_tools::groups()
+            .into_iter()
+            .flat_map(|group| group.tools)
+            .collect();
+        for page in [
+            ToolPage::SourceImpact,
+            ToolPage::PatchPackagePreview,
+            ToolPage::ProfileSettings,
+            ToolPage::WhdloadOptions,
+            ToolPage::OpticalCompare,
+        ] {
+            let route = Route::Tool(page);
+            assert_eq!(tools.iter().filter(|tool| tool.route == route).count(), 1);
+            assert!(ToolPage::ALL.contains(&page));
+            assert_eq!(
+                tools
+                    .iter()
+                    .find(|tool| tool.route == route)
+                    .unwrap()
+                    .safety,
+                all_tools::ToolSafety::LookingOnly
+            );
+            app.go(route.clone());
+            let output = tests::frame(&context, &mut app, [1280.0, 900.0]);
+            assert_eq!(app.router.current, route);
+            assert!(tests::page_reachability::visible_text(
+                &output,
+                page.title()
+            ));
+            app.back();
+            assert_eq!(app.router.current, Route::Home);
         }
     }
 }
