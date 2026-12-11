@@ -114,6 +114,19 @@ fn fingerprint(
     hasher.finish()
 }
 
+/// The least height of the preview list: about three rows of detail, so the
+/// list is never a one-row sliver; the page scrolls instead when the window is
+/// short.
+pub(super) const LIST_MIN_HEIGHT: f32 = 300.0;
+
+/// Height for the preview list: what is left of the visible page below the
+/// list's top, less the room the Rename button and the card's edge need, and
+/// never less than [`LIST_MIN_HEIGHT`]. Pure, so it is testable.
+pub(super) fn list_height(visible_bottom: f32, list_top: f32) -> f32 {
+    let footer = page_kit::TARGET + 3.0 * page_kit::GAP;
+    (visible_bottom - list_top - footer).max(LIST_MIN_HEIGHT)
+}
+
 /// Rows drawn per page of the preview (the preview itself has no cap).
 pub(super) const PAGE_ROWS: usize = 100;
 
@@ -917,9 +930,11 @@ pub(super) fn show_rule_card(
                     }
                 });
             }
+            let height = list_height(ui.clip_rect().bottom(), ui.cursor().top());
             egui::ScrollArea::vertical()
                 .id_salt("rename-rule-rows")
-                .max_height(360.0)
+                .min_scrolled_height(LIST_MIN_HEIGHT)
+                .max_height(height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let mut chosen: Option<ChosenName> = None;
@@ -1295,6 +1310,101 @@ mod tests {
             });
         });
         (output, actions)
+    }
+
+    /// The card inside a scrolling page, as on the Rename Games page, in a
+    /// window of `pixels` at UI scale `zoom`.
+    fn page_frame(
+        ctx: &egui::Context,
+        state: &mut RuleState,
+        pixels: egui::Vec2,
+        zoom: f32,
+    ) -> egui::FullOutput {
+        ctx.set_zoom_factor(zoom);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, pixels / zoom)),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // Scrolled to the end, where the list and the button are.
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        show_rule_card(ui, state, true, false);
+                    });
+            });
+        })
+    }
+
+    fn all_text_rects(output: &egui::FullOutput, prefix: &str) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, prefix: &str, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                    out.push(text.galley.rect.translate(text.pos.to_vec2()));
+                }
+                egui::Shape::Vec(nested) => nested.iter().for_each(|s| walk(s, prefix, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        output
+            .shapes
+            .iter()
+            .for_each(|c| walk(&c.shape, prefix, &mut out));
+        out
+    }
+
+    /// A short window (1600x900) at 80% and 150%: the preview list keeps at
+    /// least its minimum height (several rows, not a one-row sliver), and the
+    /// Rename button sits below the list, never over it.
+    #[test]
+    fn the_preview_list_keeps_its_rows_and_the_button_never_overlaps_it() {
+        for zoom in [0.8_f32, 1.5] {
+            let mut state = RuleState {
+                rows: (0..300).map(|n| synthetic_row(n, Vec::new())).collect(),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let size = egui::vec2(1600.0, 900.0);
+            for _ in 0..3 {
+                page_frame(&ctx, &mut state, size, zoom);
+            }
+            let output = page_frame(&ctx, &mut state, size, zoom);
+            let rows = all_text_rects(&output, "File name: game ");
+            let button =
+                text_rect(&output, "Rename ").or_else(|| text_rect(&output, "Rename 0 files"));
+            assert!(rows.len() >= 3, "only {} rows drawn at {zoom}", rows.len());
+            if let Some(button) = button {
+                for row in &rows {
+                    assert!(
+                        row.bottom() <= button.top(),
+                        "a row overlaps the Rename button at {zoom}: {row:?} vs {button:?}"
+                    );
+                }
+            }
+            let first = rows.iter().map(|r| r.top()).fold(f32::MAX, f32::min);
+            let last = rows.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
+            assert!(
+                last - first >= LIST_MIN_HEIGHT * 0.6,
+                "the list shows only {:.0} points of rows at {zoom}",
+                last - first
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_height_uses_the_room_left_and_never_less_than_the_minimum() {
+        // Plenty of room: what is left, less the footer.
+        assert!(list_height(1125.0, 300.0) > LIST_MIN_HEIGHT);
+        assert!(
+            (list_height(1125.0, 300.0) - (825.0 - page_kit::TARGET - 3.0 * page_kit::GAP)).abs()
+                < 0.01
+        );
+        // Little or no room (the list starts near or below the window's
+        // bottom, as at 150% on 900 px): the minimum, not a sliver.
+        assert_eq!(list_height(600.0, 560.0), LIST_MIN_HEIGHT);
+        assert_eq!(list_height(600.0, 900.0), LIST_MIN_HEIGHT);
     }
 
     fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
