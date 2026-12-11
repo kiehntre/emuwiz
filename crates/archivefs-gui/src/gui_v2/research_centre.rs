@@ -198,11 +198,20 @@ impl App {
             size: g.archive.size_bytes,
             verified: g.dat_exact.is_some(),
         };
+        // The earlier answered turns of this conversation go along, so a follow-up can refer back to them.
+        let history: Vec<(String, String)> = r
+            .thread
+            .iter()
+            .filter_map(|t| match &t.result {
+                Ok(a) => Some((t.question.clone(), a.answer.clone())),
+                Err(_) => None,
+            })
+            .collect();
         r.asking = true;
-        r.answer = None;
+        r.pending = question.clone();
         r.spawn(ctx, move |b| {
             Ok(Reply::Answer(
-                b.ask(&profile, None, &question, &about)
+                b.ask(&profile, None, &question, &about, &history)
                     .map_err(|e| e.to_string()),
             ))
         });
@@ -213,9 +222,12 @@ impl App {
     fn research_ask(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         kit::section_title(ui, "Ask about a game");
         let library = self.library.clone();
-        let game = self
-            .ask_game_id()
-            .and_then(|id| library.games.iter().find(|g| g.archive.id == id));
+        let game_id = self.ask_game_id();
+        if self.rosetta.thread_game != game_id && !self.rosetta.asking {
+            self.rosetta.thread.clear();
+            self.rosetta.thread_game = game_id;
+        }
+        let game = game_id.and_then(|id| library.games.iter().find(|g| g.archive.id == id));
         let usable: Vec<archivefs_core::rosetta_bridge::Profile> = self
             .rosetta
             .profiles
@@ -292,41 +304,42 @@ impl App {
                 );
             });
         }
-        match &r.answer {
-            Some(Ok(a)) => {
-                kit::card_frame(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&a.answer).size(kit::BODY))
-                            .selectable(true)
-                            .wrap(),
+        if !r.thread.is_empty() && !r.asking && ui.button("New conversation").clicked() {
+            r.thread.clear();
+        }
+        // Newest first, so the answer just asked for is under the box and needs no scrolling.
+        for turn in r.thread.iter().rev() {
+            wrapped(ui, format!("You asked: {}", turn.question), kit::SMALL);
+            match &turn.result {
+                Ok(a) => {
+                    kit::card_frame(ui, |ui| show_answer(ui, &a.answer));
+                    let g = &a.grounded;
+                    wrapped(
+                        ui,
+                        format!(
+                            "Based on: the game's identity ({}); {} finding(s) recorded for this exact file; {} for the same game name only (not applied); emulator tools for this system: {}. Model {} answered in {:.0}s. Nothing was changed.",
+                            if g.verified {
+                                "exact catalogue match"
+                            } else {
+                                "not verified"
+                            },
+                            g.exact,
+                            g.same_game,
+                            if g.emulator { "yes" } else { "none yet" },
+                            a.model,
+                            a.seconds
+                        ),
+                        kit::SMALL,
                     );
-                });
-                let g = &a.grounded;
-                wrapped(
-                    ui,
-                    format!(
-                        "Based on: the game's identity ({}); {} finding(s) recorded for this exact file; {} for the same game name only (not applied); emulator tools for this system: {}. Model {} answered in {:.0}s. Nothing was changed.",
-                        if g.verified {
-                            "exact catalogue match"
-                        } else {
-                            "not verified"
-                        },
-                        g.exact,
-                        g.same_game,
-                        if g.emulator { "yes" } else { "none yet" },
-                        a.model,
-                        a.seconds
-                    ),
-                    kit::SMALL,
-                );
+                }
+                Err(message) => {
+                    kit::card_frame(ui, |ui| {
+                        kit::status_chip(ui, "Could not answer", Chip::Attention);
+                        wrapped(ui, message.clone(), kit::BODY);
+                    });
+                }
             }
-            Some(Err(message)) => {
-                kit::card_frame(ui, |ui| {
-                    kit::status_chip(ui, "Could not answer", Chip::Attention);
-                    wrapped(ui, message.clone(), kit::BODY);
-                });
-            }
-            None => {}
+            ui.add_space(6.0);
         }
         ui.add_space(kit::GAP);
     }
@@ -751,5 +764,31 @@ impl App {
                 kit::SMALL,
             );
         }
+    }
+}
+
+/// Shows a model's answer as plain text: small models write Markdown, and the stars and hashes must not show. A line that is
+/// only bold (or a `#` heading) is shown as a heading; other `**` marks are dropped.
+fn show_answer(ui: &mut egui::Ui, text: &str) {
+    for line in text.lines() {
+        let t = line.trim();
+        let heading = t.trim_start_matches('#').trim();
+        let is_heading = t.starts_with('#')
+            || (t.starts_with("**") && (t.ends_with("**") || t.ends_with(":**")) && t.matches("**").count() == 2);
+        let clean = heading.replace("**", "").replace('`', "");
+        let clean = if t.starts_with("* ") || t.starts_with("- ") {
+            format!("\u{2022} {}", clean[2.min(clean.len())..].trim_start_matches([' ', '*']))
+        } else {
+            clean
+        };
+        if clean.trim().is_empty() {
+            ui.add_space(6.0);
+            continue;
+        }
+        let mut rich = egui::RichText::new(clean).size(kit::BODY);
+        if is_heading {
+            rich = rich.strong();
+        }
+        ui.add(egui::Label::new(rich).selectable(true).wrap());
     }
 }

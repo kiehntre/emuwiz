@@ -103,9 +103,10 @@ class Ask(unittest.TestCase):
 
     def tearDown(self): self.srv.shutdown(); shutil.rmtree(self.root, ignore_errors=True)
 
-    def ask(self, model='m', port=None, file_name='Test Game (USA).md', question='What is hidden?'):
+    def ask(self, model='m', port=None, file_name='Test Game (USA).md', question='What is hidden?', history=None):
         d = {'profile': {'name': 'p', 'base_url': 'http://127.0.0.1:%d/v1' % (port or self.port), 'model': model}, 'question': question,
              'game': {'title': 'Test Game', 'platform': 'MegaDrive', 'file_name': file_name, 'system': 'megadrive', 'size': 524288, 'verified': True}}
+        if history: d['history'] = history
         r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'ask'], input=json.dumps(d), capture_output=True, text=True, env=self.env)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
@@ -115,6 +116,15 @@ class Ask(unittest.TestCase):
         self.assertEqual(r['grounded']['exact'], 1); self.assertEqual(r['grounded']['same_game'], 0); self.assertTrue(r['grounded']['emulator'])
         sent = json.dumps(self.seen[-1])
         self.assertIn('Level select', sent); self.assertIn('Test Game (USA).md', sent); self.assertNotIn('Sound test', sent)
+
+    def test_earlier_turns_go_to_the_model_before_the_new_question(self):
+        r = self.ask(question='And where?', history=[{'q': 'What is hidden?', 'a': 'A sound test.'}])
+        self.assertIn('answer', r)
+        roles = [(m['role'], m['content'][:20]) for m in self.seen[-1]['messages']]
+        self.assertEqual([x[0] for x in roles], ['system', 'user', 'assistant', 'user'])
+        self.assertEqual(self.seen[-1]['messages'][1]['content'], 'What is hidden?')
+        self.assertEqual(self.seen[-1]['messages'][2]['content'], 'A sound test.')
+        self.assertIn('And where?', self.seen[-1]['messages'][3]['content'])
 
     def test_a_note_for_a_different_file_is_never_offered_as_true_for_this_one(self):
         r = self.ask(file_name='Test Game (Europe).md')           # same game name, other revision file: not an exact match

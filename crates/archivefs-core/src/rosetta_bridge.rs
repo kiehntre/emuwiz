@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 /// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
 /// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added). Raise it with `BRIDGE_VERSION` whenever a
 /// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
-pub const REQUIRED_HELPER_VERSION: u64 = 4;
+pub const REQUIRED_HELPER_VERSION: u64 = 5;
 
 /// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
@@ -554,9 +554,14 @@ impl RosettaBridge {
         api_key: Option<&str>,
         question: &str,
         game: &AskGame,
+        history: &[(String, String)],
     ) -> Result<Answer, BridgeError> {
         let mut body = Self::form(profile, api_key);
         body["question"] = json!(question);
+        body["history"] = json!(history
+            .iter()
+            .map(|(q, a)| json!({"q": q, "a": a}))
+            .collect::<Vec<_>>());
         body["game"] = json!(game);
         let v = self.call(&["ask"], Some(&body), NETWORK)?;
         if let Some(message) = v.get("ask_error").and_then(Value::as_str) {

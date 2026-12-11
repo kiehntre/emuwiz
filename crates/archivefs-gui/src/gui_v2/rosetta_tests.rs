@@ -29,8 +29,8 @@ providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":true,"reason":""}},"nes":{{"supported":false,"reason":"not yet"}}}}}}';;
 job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-version) echo '{{"bridge_version":4}}';;
-ask) echo "$in" > "{ask}"; case "$in" in *failme*) echo '{{"ask_error":"Could not reach the model server at http://127.0.0.1:8080/v1. Is it running?"}}';; *) echo '{{"answer":"The fake model answers.","model":"m","seconds":2.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; esac;;
+version) echo '{{"bridge_version":5}}';;
+ask) echo "$in" > "{ask}"; case "$in" in *boldme*) echo '{{"answer":"A **sound test** exists.","model":"m","seconds":1.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; *failme*) echo '{{"ask_error":"Could not reach the model server at http://127.0.0.1:8080/v1. Is it running?"}}';; *) echo '{{"answer":"The fake model answers.","model":"m","seconds":2.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; esac;;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
@@ -178,7 +178,7 @@ fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
     let script = dir.path().join("tools/rosetta_bridge.py");
     let text = std::fs::read_to_string(&script)
         .unwrap()
-        .replace(r#""bridge_version":4"#, r#""bridge_version":1"#);
+        .replace(r#""bridge_version":5"#, r#""bridge_version":1"#);
     std::fs::write(&script, text).unwrap();
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -478,6 +478,62 @@ fn the_game_last_open_in_emuwiz_is_the_game_a_question_is_about() {
     settle();
     let sent = std::fs::read_to_string(dir.path().join("ask.json")).unwrap();
     assert!(sent.contains("Comix Zone (USA).md"), "{sent}");
+}
+
+#[test]
+fn a_follow_up_carries_the_earlier_turns_and_a_new_game_starts_a_new_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    app.rosetta.question = "Does it have a debug menu?".into();
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    app.rosetta.ask_profile = "home".into();
+    app.send_question(&context);
+    for _ in 0..6 {
+        settle();
+        frame(&context, &mut app, [1280.0, 1400.0]);
+    }
+    assert_eq!(app.rosetta.thread.len(), 1);
+    assert!(
+        app.rosetta.question.is_empty(),
+        "the box is ready for the follow-up"
+    );
+    app.rosetta.question = "Where is it?".into();
+    app.send_question(&context);
+    for _ in 0..6 {
+        settle();
+        frame(&context, &mut app, [1280.0, 1400.0]);
+    }
+    let sent = std::fs::read_to_string(dir.path().join("ask.json")).unwrap();
+    assert!(sent.contains("\"question\":\"Where is it?\""), "{sent}");
+    assert!(
+        sent.contains("Does it have a debug menu?") && sent.contains("The fake model answers."),
+        "the first question and its answer go along: {sent}"
+    );
+    assert_eq!(app.rosetta.thread.len(), 2);
+    // another game: the conversation starts again
+    app.rosetta.research.chosen_games.clear();
+    app.router.last_game = Some(2);
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    assert!(app.rosetta.thread.is_empty(), "a new game is a new conversation");
+}
+
+#[test]
+fn markdown_stars_in_an_answer_are_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    app.rosetta.question = "boldme".into();
+    frame(&context, &mut app, [1280.0, 1400.0]);
+    app.rosetta.ask_profile = "home".into();
+    app.send_question(&context);
+    for _ in 0..6 {
+        settle();
+        frame(&context, &mut app, [1280.0, 1400.0]);
+    }
+    let text = answer_text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    assert!(text.contains("A sound test exists."), "{text}");
+    assert!(!text.contains("**"), "{text}");
 }
 
 fn answer_text(output: &egui::FullOutput) -> String {

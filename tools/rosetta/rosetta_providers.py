@@ -134,12 +134,16 @@ ASK_SYSTEM = ('You are the research assistant inside EmuWiz, a game preservation
               'as not shown to apply to this exact file are unverified: never present them as true for it. Never invent cheat codes, memory addresses or '
               'hidden-menu steps; if you do not know, say so and suggest what could be checked. Never tell the person to change a game file. Keep it short and plain.')
 
-def ask(p, question, context):
+def ask(p, question, context, history=()):
     """One grounded question to the chosen model, through the same request point as everything else. Returns {answer, tokens_in, tokens_out, seconds, model}.
     Raises AskError with a plain-language message (never a key, never a raw traceback)."""
     if not str(question).strip(): raise AskError('Type a question first.')
     if not p.get('model'): raise AskError('No model is chosen for this provider. Open AI Providers, press "Find models", pick one and save.')
-    msgs = [{'role': 'system', 'content': ASK_SYSTEM}, {'role': 'user', 'content': context + '\n\nQuestion: ' + str(question).strip()[:2000]}]
+    msgs = [{'role': 'system', 'content': ASK_SYSTEM}]
+    for h in list(history)[-4:]:   # the earlier turns of this conversation about this game, so a follow-up can refer back to them
+        if isinstance(h, dict) and str(h.get('q', '')).strip() and str(h.get('a', '')).strip():
+            msgs += [{'role': 'user', 'content': str(h['q']).strip()[:2000]}, {'role': 'assistant', 'content': str(h['a']).strip()[:3000]}]
+    msgs.append({'role': 'user', 'content': context + '\n\nQuestion: ' + str(question).strip()[:2000]})
     t = time.time()
     try: r = chat(p, msgs, max_tokens=1200, temperature=0.4, timeout=240)
     except urllib.error.HTTPError as e:

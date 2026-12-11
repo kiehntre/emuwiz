@@ -39,6 +39,12 @@ pub(super) enum Reply {
     HelperUpdated(archivefs_core::rosetta_bridge::HelperUpdate),
 }
 
+/// One question in a conversation and what came back (an answer, or the plain-words reason there was none).
+pub(super) struct Turn {
+    pub question: String,
+    pub result: Result<archivefs_core::rosetta_bridge::Answer, String>,
+}
+
 pub(super) struct Rosetta {
     /// The person's ROSETTA collection folder (editable; the research tools live there).
     pub folder: String,
@@ -51,7 +57,11 @@ pub(super) struct Rosetta {
     pub question: String,
     pub ask_profile: String,
     pub asking: bool,
-    pub answer: Option<Result<archivefs_core::rosetta_bridge::Answer, String>>,
+    /// The conversation about one game, oldest first; `thread_game` is the game it is about (it starts again when the game changes).
+    pub thread: Vec<Turn>,
+    pub thread_game: Option<i64>,
+    /// The question that is out right now (it joins the thread when its answer arrives).
+    pub pending: String,
     pub systems: Vec<(String, bool, String)>,
     pub models: Vec<String>,
     pub capabilities: Vec<(String, Capability)>,
@@ -106,7 +116,9 @@ impl Default for Rosetta {
             question: String::new(),
             ask_profile: String::new(),
             asking: false,
-            answer: None,
+            thread: Vec::new(),
+            thread_game: None,
+            pending: String::new(),
         }
     }
 }
@@ -212,7 +224,11 @@ impl Rosetta {
                 Ok(Reply::Capabilities(c)) => self.capabilities = c,
                 Ok(Reply::Answer(a)) => {
                     self.asking = false;
-                    self.answer = Some(a);
+                    let question = std::mem::take(&mut self.pending);
+                    if a.is_ok() && self.question.trim() == question {
+                        self.question.clear();
+                    }
+                    self.thread.push(Turn { question, result: a });
                 }
                 Ok(Reply::Systems(s)) => self.systems = s,
                 Ok(Reply::Saved) => self.profiles_loaded = false,
