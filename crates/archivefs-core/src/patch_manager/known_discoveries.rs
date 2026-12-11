@@ -444,7 +444,10 @@ impl KnownDiscovery {
     /// complete recipe alone does not say activation worked through EmuWiz.
     pub fn recipe_verified_in_retroarch(&self) -> bool {
         self.verification == "retroarch_verified"
-            || self.launch.as_ref().is_some_and(KnownLaunch::verified_in_retroarch)
+            || self
+                .launch
+                .as_ref()
+                .is_some_and(KnownLaunch::verified_in_retroarch)
     }
 
     /// Why a verified entry cannot be opened from the Museum yet, or `None`
@@ -453,6 +456,10 @@ impl KnownDiscovery {
     pub fn playable_gap(&self) -> Option<&'static str> {
         if self.tier() != Some(Tier::Verified) {
             return Some("Not verified yet");
+        }
+        // Checked in the test host only: shown as verified, never as openable.
+        if self.verification == "emulator_verified" {
+            return Some("Verified in the test host, not launchable yet");
         }
         match &self.launch {
             None => Some("No launch recipe yet"),
@@ -504,7 +511,7 @@ impl KnownDiscovery {
     /// True when this entry's name is only a truncated start of `title`
     /// (an N64 header name): a possible match, never a confirmed one.
     pub fn is_truncated_name_match(&self, title: &str) -> bool {
-        let wanted = normalise(title);
+        let wanted = normalise(without_game_extension(title));
         !self.names(&wanted) && self.truncated_name_of(&wanted)
     }
 
@@ -690,6 +697,29 @@ pub fn parse_known_discoveries(bytes: &[u8]) -> Result<KnownDiscoveries, KnownDi
     })
 }
 
+/// Game-file extensions that may trail a loose, unidentified file's name.
+const GAME_FILE_EXTENSIONS: &[&str] = &[
+    "md", "smd", "gen", "bin", "32x", "sms", "gg", "gb", "gbc", "gba", "nes", "fds", "sfc", "smc",
+    "snes", "z64", "n64", "v64", "ndd", "nds", "3ds", "iso", "cue", "chd", "gcm", "rvz", "wbfs",
+    "pce", "a26", "a78", "lnx", "j64", "ws", "wsc", "ngp", "ngc", "vb", "d64", "t64", "tap", "tzx",
+    "z80", "sna", "adf", "adz", "dsk", "ipf",
+];
+
+/// The name without one trailing known game-file extension ("Comix Zone
+/// (USA).md" -> "Comix Zone (USA)"). Only an allowlisted extension after a
+/// non-empty name is cut; any other dot in a title is part of the title.
+fn without_game_extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.trim().is_empty()
+                && GAME_FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) =>
+        {
+            stem
+        }
+        _ => name,
+    }
+}
+
 fn normalise(value: &str) -> String {
     value
         .chars()
@@ -835,7 +865,7 @@ impl KnownDiscoveries {
         let Some(platform) = crate::canonical_platform_for_alias(platform) else {
             return Vec::new();
         };
-        let wanted = normalise(title);
+        let wanted = normalise(without_game_extension(title));
         // Only N64 names are cut to a 20-character header; elsewhere a short
         // name that begins another title is a different game.
         let truncating = crate::canonical_platform_for_alias("Nintendo 64") == Some(platform);
@@ -1349,5 +1379,79 @@ mod tests {
         assert!(entry.has_kind(MuseumKind::Mystery));
         assert!(!entry.has_kind(MuseumKind::Documented));
         assert!(entry.mystery.is_some(), "the card is still shown");
+    }
+
+    #[test]
+    fn a_loose_file_name_matches_by_name_only_never_exact() {
+        let list = list_of(&[
+            entry_json(
+                "a",
+                "Comix Zone (USA)",
+                "Sega - Mega Drive - Genesis",
+                "lead",
+                r#","sha1":"0123456789abcdef0123456789abcdef01234567""#,
+            ),
+            entry_json(
+                "b",
+                "Dr. Mario (USA)",
+                "Nintendo - Nintendo Entertainment System",
+                "lead",
+                "",
+            ),
+        ]);
+        let md = "Sega - Mega Drive - Genesis";
+        let name_only = list.for_game(md, "Comix Zone (USA).md", None);
+        assert_eq!(name_only.len(), 1);
+        assert_eq!(
+            name_only[0].fit(None),
+            Fit::Unchecked,
+            "name-only, never exact"
+        );
+        assert_eq!(list.for_game(md, "COMIX ZONE (USA).MD", None).len(), 1);
+        // Exact still needs the complete hash.
+        let file_sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(name_only[0].fit(Some(file_sha)), Fit::Exact);
+        assert_eq!(
+            name_only[0].fit(Some("ffffffffffffffffffffffffffffffffffffffff")),
+            Fit::Other
+        );
+        // Parts of a real title that look like extensions are kept.
+        assert_eq!(without_game_extension("Dr. Mario (USA)"), "Dr. Mario (USA)");
+        assert_eq!(
+            without_game_extension("Sega Rally.Championship"),
+            "Sega Rally.Championship"
+        );
+        assert_eq!(without_game_extension("Game.Gear Demo"), "Game.Gear Demo");
+        assert_eq!(without_game_extension(".md"), ".md");
+        assert_eq!(without_game_extension("Some Game.exe"), "Some Game.exe");
+        let nes = "Nintendo - Nintendo Entertainment System";
+        assert_eq!(list.for_game(nes, "Dr. Mario (USA).nes", None).len(), 1);
+        assert_eq!(list.for_game(nes, "Dr. Mario (USA)", None).len(), 1);
+    }
+
+    #[test]
+    fn a_headless_only_verification_is_never_playable() {
+        let list = list_of(&[
+            entry_json(
+                "h",
+                "Zoom",
+                "S",
+                "verified",
+                &format!(r#"{GOOD_LAUNCH},"verification":"emulator_verified""#),
+            ),
+            entry_json(
+                "r",
+                "Zoom",
+                "S",
+                "verified",
+                &format!(r#"{GOOD_LAUNCH},"verification":"retroarch_verified""#),
+            ),
+        ]);
+        assert!(!list.entries[0].has_kind(MuseumKind::Playable));
+        assert_eq!(
+            list.entries[0].playable_gap(),
+            Some("Verified in the test host, not launchable yet")
+        );
+        assert!(list.entries[1].has_kind(MuseumKind::Playable));
     }
 }
