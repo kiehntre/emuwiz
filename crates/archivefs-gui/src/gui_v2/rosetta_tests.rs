@@ -515,7 +515,10 @@ fn a_follow_up_carries_the_earlier_turns_and_a_new_game_starts_a_new_conversatio
     app.rosetta.research.chosen_games.clear();
     app.router.last_game = Some(2);
     frame(&context, &mut app, [1280.0, 1400.0]);
-    assert!(app.rosetta.thread.is_empty(), "a new game is a new conversation");
+    assert!(
+        app.rosetta.thread.is_empty(),
+        "a new game is a new conversation"
+    );
 }
 
 #[test]

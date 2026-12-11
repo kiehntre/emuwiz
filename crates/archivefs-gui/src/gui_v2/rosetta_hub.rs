@@ -235,7 +235,10 @@ impl Rosetta {
                     if a.is_ok() && self.question.trim() == question {
                         self.question.clear();
                     }
-                    self.thread.push(Turn { question, result: a });
+                    self.thread.push(Turn {
+                        question,
+                        result: a,
+                    });
                 }
                 Ok(Reply::Systems(s)) => self.systems = s,
                 Ok(Reply::Saved) => self.profiles_loaded = false,

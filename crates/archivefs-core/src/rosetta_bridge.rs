@@ -630,10 +630,12 @@ impl RosettaBridge {
     ) -> Result<Answer, BridgeError> {
         let mut body = Self::form(profile, api_key);
         body["question"] = json!(question);
-        body["history"] = json!(history
-            .iter()
-            .map(|(q, a)| json!({"q": q, "a": a}))
-            .collect::<Vec<_>>());
+        body["history"] = json!(
+            history
+                .iter()
+                .map(|(q, a)| json!({"q": q, "a": a}))
+                .collect::<Vec<_>>()
+        );
         body["game"] = json!(game);
         let v = self.call(&["ask"], Some(&body), NETWORK)?;
         if let Some(message) = v.get("ask_error").and_then(Value::as_str) {

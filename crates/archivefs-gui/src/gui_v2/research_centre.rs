@@ -215,7 +215,10 @@ impl App {
         r.spawn(ctx, move |b| {
             let mut about = about;
             // The Museum list is a few MB: read it here on the worker, with the Cheats Centre's own loader and matching.
-            archivefs_core::rosetta_bridge::attach_museum_findings(&mut about, file_sha1.as_deref());
+            archivefs_core::rosetta_bridge::attach_museum_findings(
+                &mut about,
+                file_sha1.as_deref(),
+            );
             Ok(Reply::Answer(
                 b.ask(&profile, None, &question, &about, &history)
                     .map_err(|e| e.to_string()),
@@ -790,10 +793,15 @@ fn show_answer(ui: &mut egui::Ui, text: &str) {
         let t = line.trim();
         let heading = t.trim_start_matches('#').trim();
         let is_heading = t.starts_with('#')
-            || (t.starts_with("**") && (t.ends_with("**") || t.ends_with(":**")) && t.matches("**").count() == 2);
+            || (t.starts_with("**")
+                && (t.ends_with("**") || t.ends_with(":**"))
+                && t.matches("**").count() == 2);
         let clean = heading.replace("**", "").replace('`', "");
         let clean = if t.starts_with("* ") || t.starts_with("- ") {
-            format!("\u{2022} {}", clean[2.min(clean.len())..].trim_start_matches([' ', '*']))
+            format!(
+                "\u{2022} {}",
+                clean[2.min(clean.len())..].trim_start_matches([' ', '*'])
+            )
         } else {
             clean
         };
