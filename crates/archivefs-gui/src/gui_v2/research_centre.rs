@@ -838,6 +838,8 @@ fn show_answer(ui: &mut egui::Ui, text: &str) {
         } else {
             clean
         };
+        // Single stars are Markdown emphasis (*like this*); a model answer is plain text here.
+        let clean = clean.replace('*', "");
         if clean.trim().is_empty() {
             ui.add_space(6.0);
             continue;

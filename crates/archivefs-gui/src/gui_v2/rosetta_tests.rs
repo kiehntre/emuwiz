@@ -30,7 +30,7 @@ systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes"
 job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
 version) echo '{{"bridge_version":5}}';;
-ask) echo "$in" > "{ask}"; case "$in" in *boldme*) echo '{{"answer":"A **sound test** exists.","model":"m","seconds":1.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; *failme*) echo '{{"ask_error":"Could not reach the model server at http://127.0.0.1:8080/v1. Is it running?"}}';; *) echo '{{"answer":"The fake model answers.","model":"m","seconds":2.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; esac;;
+ask) echo "$in" > "{ask}"; case "$in" in *boldme*) echo '{{"answer":"A **sound test** exists in *Comix Zone*.","model":"m","seconds":1.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; *failme*) echo '{{"ask_error":"Could not reach the model server at http://127.0.0.1:8080/v1. Is it running?"}}';; *) echo '{{"answer":"The fake model answers.","model":"m","seconds":2.0,"grounded":{{"exact":1,"same_game":0,"emulator":true,"verified":true}}}}';; esac;;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
@@ -535,8 +535,8 @@ fn markdown_stars_in_an_answer_are_not_shown() {
         frame(&context, &mut app, [1280.0, 1400.0]);
     }
     let text = answer_text(&frame(&context, &mut app, [1280.0, 1400.0]));
-    assert!(text.contains("A sound test exists."), "{text}");
-    assert!(!text.contains("**"), "{text}");
+    assert!(text.contains("A sound test exists in Comix Zone."), "{text}");
+    assert!(!text.contains('*'), "{text}");
 }
 
 fn answer_text(output: &egui::FullOutput) -> String {
