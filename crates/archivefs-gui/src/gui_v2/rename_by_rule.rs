@@ -1250,6 +1250,7 @@ mod tests {
                 label: "Verified catalogue".into(),
                 status: CandidateStatus::Applicable,
                 audited: None,
+                disc_tracks: Vec::new(),
             }),
         );
         state.start_preview(games.clone());
@@ -1583,6 +1584,7 @@ mod tests {
             stem: "Verified Name".into(),
             label: "catalogue Redump".into(),
             status: CandidateStatus::RecheckRequired,
+            disc_tracks: Vec::new(),
             audited: Some(LibraryItemHashes {
                 size_bytes: Some(3),
                 crc32: Some("352441c2".into()),
@@ -1623,6 +1625,7 @@ mod tests {
                     label: "catalogue Redump".into(),
                     status: CandidateStatus::Applicable,
                     audited: None,
+                    disc_tracks: Vec::new(),
                 }),
             );
         }

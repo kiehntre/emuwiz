@@ -59,6 +59,10 @@ pub struct CandidateName {
     pub status: CandidateStatus,
     /// What the audit matched, for a candidate that needs a recheck.
     pub audited: Option<crate::dat::library_identity_summary::LibraryItemHashes>,
+    /// A verified loose disc (CUE/GDI): the sheet and every track with the
+    /// hashes the audit found, taken from the core candidate. Empty for an
+    /// ordinary single file.
+    pub disc_tracks: Vec<crate::dat::current_dat_identity::DiscTrack>,
 }
 
 /// Whether a candidate may be applied as it is.
@@ -130,6 +134,7 @@ impl NameSource {
             label: label.into(),
             status: CandidateStatus::Applicable,
             audited: None,
+            disc_tracks: Vec::new(),
         }))
     }
 }
@@ -242,6 +247,7 @@ pub fn catalogue_candidates(
             label: format!("catalogue {}", core.source_label),
             status,
             audited: Some(core.audited),
+            disc_tracks: core.disc_tracks,
         };
         if !out.contains(&candidate) {
             out.push(candidate);
@@ -272,9 +278,28 @@ pub fn recheck_rule_candidate(
         status: CandidateNameStatus::RecheckRequired,
         source: CandidateSource::Catalogue,
         audited,
+        disc_tracks: candidate.disc_tracks.clone(),
     };
+    // A loose disc is its sheet and every track: with no tracks the sheet
+    // alone cannot vouch for it, so there is nothing to recheck.
+    let is_sheet = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cue") || e.eq_ignore_ascii_case("gdi"));
+    if is_sheet && core.disc_tracks.is_empty() {
+        return Err(
+            "Recheck is unavailable: the disc's tracks were not saved, and the sheet alone cannot vouch for it"
+                .into(),
+        );
+    }
     let parent = path.parent().ok_or("This game has no folder.")?;
-    let trusted = crate::safe_read::TrustedRoots::from_paths(vec![parent.to_path_buf()]);
+    let mut roots = vec![parent.to_path_buf()];
+    roots.extend(
+        core.disc_tracks
+            .iter()
+            .filter_map(|track| track.path.parent().map(|p| p.to_path_buf())),
+    );
+    let trusted = crate::safe_read::TrustedRoots::from_paths(roots);
     match recheck_candidate_content(path, &core, &trusted, cancel) {
         RecheckOutcome::Matches => Ok(CandidateName {
             status: CandidateStatus::Applicable,
@@ -669,6 +694,7 @@ mod tests {
                 label: "Hasheous".into(),
                 status,
                 audited: None,
+                disc_tracks: Vec::new(),
             })
         };
         assert_eq!(
@@ -714,6 +740,7 @@ mod tests {
             label: "catalogue Redump".into(),
             status: CandidateStatus::RecheckRequired,
             audited: Some(audited_abc(sha1)),
+            disc_tracks: Vec::new(),
         };
         // Not applicable before the recheck.
         let before = NameSource::Candidate(candidate("a9993e364706816aba3e25717850c26c9cd0d89d"));
@@ -787,5 +814,48 @@ mod tests {
             Some(&control),
         );
         assert!(stopped.is_empty());
+    }
+
+    /// A loose disc's candidate rechecks EVERY track: a changed second track
+    /// withdraws the name and names the file; a disc candidate with no
+    /// tracks is unavailable, never a match.
+    #[test]
+    fn a_loose_disc_candidate_rechecks_every_track_and_one_without_tracks_is_unavailable() {
+        use crate::dat::current_dat_identity::DiscTrack;
+        let dir = tempfile::tempdir().unwrap();
+        let sheet = dir.path().join("Game.cue");
+        let track = dir.path().join("Game.bin");
+        std::fs::write(&sheet, b"abc").unwrap();
+        std::fs::write(&track, b"abc").unwrap();
+        let hashes = audited_abc("a9993e364706816aba3e25717850c26c9cd0d89d");
+        let candidate = CandidateName {
+            stem: "Verified Disc".into(),
+            label: "catalogue Redump".into(),
+            status: CandidateStatus::RecheckRequired,
+            audited: Some(hashes.clone()),
+            disc_tracks: vec![
+                DiscTrack {
+                    path: sheet.clone(),
+                    audited: hashes.clone(),
+                },
+                DiscTrack {
+                    path: track.clone(),
+                    audited: hashes,
+                },
+            ],
+        };
+        let ok = recheck_rule_candidate(&sheet, &candidate, None).unwrap();
+        assert_eq!(ok.status, CandidateStatus::Applicable);
+        // Only the second track changes; the sheet is untouched.
+        std::fs::write(&track, b"damaged").unwrap();
+        let why = recheck_rule_candidate(&sheet, &candidate, None).unwrap_err();
+        assert!(why.contains("Game.bin"), "{why}");
+        // No saved tracks: never a match.
+        let bare = CandidateName {
+            disc_tracks: Vec::new(),
+            ..candidate
+        };
+        let why = recheck_rule_candidate(&sheet, &bare, None).unwrap_err();
+        assert!(why.contains("sheet alone"), "{why}");
     }
 }
