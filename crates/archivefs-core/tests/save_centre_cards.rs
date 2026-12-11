@@ -110,3 +110,35 @@ fn a_card_that_is_already_its_own_root_is_not_added_again() {
     )];
     assert!(card_state_roots(&found, &own).is_empty());
 }
+
+#[test]
+fn a_card_a_broader_root_already_recognises_is_not_counted_twice() {
+    let temp = tempfile::tempdir().unwrap();
+    let saves = temp.path().join("saves");
+    fs::create_dir_all(&saves).unwrap();
+    // `.mcr` is recognised as a card by either root.
+    write_ps1_card(&saves.join("Both.mcr"));
+    let found = find_cards_in(&saves, Some("RetroArch"));
+    assert_eq!(found.len(), 1);
+    let broad = vec![PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        &saves,
+        None,
+    )];
+    let mut roots = broad.clone();
+    roots.extend(card_state_roots(&found, &broad));
+    let mut inventory = inventory_persistent_state(&roots);
+    let both_roots = inventory
+        .records
+        .iter()
+        .filter(|record| record.state_type == PersistentStateType::MemoryCard)
+        .count();
+    assert_eq!(both_roots, 2, "two roots reach the card: the scenario");
+    inventory.keep_cards_as_cards();
+    let cards: Vec<_> = inventory
+        .records
+        .iter()
+        .filter(|record| record.state_type == PersistentStateType::MemoryCard)
+        .collect();
+    assert_eq!(cards.len(), 1, "the card is counted once: {cards:?}");
+}
