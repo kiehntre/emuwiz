@@ -350,7 +350,11 @@ fn every_whats_new_button_opens_its_own_page() {
         app.go(card.route.clone());
         frame(&context, &mut app, [1280.0, 900.0]);
         let text = shown_text(&frame(&context, &mut app, [1280.0, 900.0]));
-        assert_eq!(app.router.current, card.route, "{}: stayed on its page", card.title);
+        assert_eq!(
+            app.router.current, card.route,
+            "{}: stayed on its page",
+            card.title
+        );
         let title = match &card.route {
             Route::Section(section) => section.title(),
             Route::Tool(page) => page.title(),
