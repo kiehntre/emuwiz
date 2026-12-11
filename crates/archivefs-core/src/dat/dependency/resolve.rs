@@ -532,8 +532,11 @@ impl<'a> Resolver<'a> {
     /// this run: the archive carries the shared chip itself, as a non-merged
     /// MAME set does (a real `pacman.zip` holds the chips its parent
     /// `puckman` also lists). The row was matched by checksum, and a `merge=`
-    /// whose checksum disagrees with its target is refused elsewhere as
-    /// contradictory, so the content the parent would have supplied is here.
+    /// whose checksum or size disagrees with its target is refused as
+    /// contradictory by `owner::rom_owner_with` before this is reached, so the
+    /// content the parent would have supplied is here. Like the owner path
+    /// (`member_outcome`), this reads the run-wide evidence: dependency
+    /// outcomes are collection-level by design, keyed per declaration.
     /// Without this a complete non-merged clone could never be Complete when
     /// its parent set is not in the collection.
     fn borrower_holds_it(&self, index: usize, rom: &DatRomEntry) -> bool {
