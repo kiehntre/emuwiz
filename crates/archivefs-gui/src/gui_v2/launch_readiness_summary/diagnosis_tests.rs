@@ -989,6 +989,7 @@ fn arcade_findings_name_the_catalogue_not_a_missing_file() {
 /// catalogue, never a missing file.
 #[test]
 fn an_arcade_retroarch_option_also_names_the_catalogue_not_a_missing_file() {
+    use archivefs_core::emulator_environment::retroarch::{ProfileKind, ProfileRef, ProfileScope};
     let mut candidate = blocked(
         &[LaunchBlockerKind::ContentNotResolved],
         None,
