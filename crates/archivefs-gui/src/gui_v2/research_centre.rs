@@ -208,6 +208,7 @@ impl App {
             })
             .collect();
         r.asking = true;
+        r.asking_since = Some(std::time::Instant::now());
         r.pending = question.clone();
         r.spawn(ctx, move |b| {
             Ok(Reply::Answer(
@@ -297,19 +298,29 @@ impl App {
         if r.asking {
             ui.horizontal(|ui| {
                 ui.spinner();
+                let waited = r.asking_since.map_or(0, |t| t.elapsed().as_secs());
                 wrapped(
                     ui,
-                    "Waiting for the model. A local model can take a minute.",
+                    format!("Waiting for the model ({waited} s). A local model can take a minute."),
                     kit::SMALL,
                 );
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
             });
         }
         if !r.thread.is_empty() && !r.asking && ui.button("New conversation").clicked() {
             r.thread.clear();
         }
         // Newest first, so the answer just asked for is under the box and needs no scrolling.
-        for turn in r.thread.iter().rev() {
-            wrapped(ui, format!("You asked: {}", turn.question), kit::SMALL);
+        for (n, turn) in r.thread.iter().rev().enumerate() {
+            let asked = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("You asked: {}", turn.question)).size(kit::SMALL),
+                )
+                .wrap(),
+            );
+            if n == 0 && std::mem::take(&mut r.scroll_to_answer) {
+                asked.scroll_to_me(Some(egui::Align::TOP));
+            }
             match &turn.result {
                 Ok(a) => {
                     kit::card_frame(ui, |ui| show_answer(ui, &a.answer));

@@ -62,6 +62,9 @@ pub(super) struct Rosetta {
     pub thread_game: Option<i64>,
     /// The question that is out right now (it joins the thread when its answer arrives).
     pub pending: String,
+    /// When the question that is out was sent (to show how long it has waited), and whether the page should scroll to a new answer.
+    pub asking_since: Option<std::time::Instant>,
+    pub scroll_to_answer: bool,
     pub systems: Vec<(String, bool, String)>,
     pub models: Vec<String>,
     pub capabilities: Vec<(String, Capability)>,
@@ -119,6 +122,8 @@ impl Default for Rosetta {
             thread: Vec::new(),
             thread_game: None,
             pending: String::new(),
+            asking_since: None,
+            scroll_to_answer: false,
         }
     }
 }
@@ -224,6 +229,8 @@ impl Rosetta {
                 Ok(Reply::Capabilities(c)) => self.capabilities = c,
                 Ok(Reply::Answer(a)) => {
                     self.asking = false;
+                    self.asking_since = None;
+                    self.scroll_to_answer = true;
                     let question = std::mem::take(&mut self.pending);
                     if a.is_ok() && self.question.trim() == question {
                         self.question.clear();
