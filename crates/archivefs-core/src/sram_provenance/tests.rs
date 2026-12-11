@@ -2864,8 +2864,8 @@ fn a_record_is_current_only_under_the_scope_of_its_own_retroarch() {
     let mut flatpak = native.clone();
     flatpak.scope.profile = format!("flatpak-{}", native.scope.profile);
     assert_ne!(native.scope, flatpak.scope);
-    let only_native: &[Scope] = &[native.scope.clone()];
-    let only_flatpak: &[Scope] = &[flatpak.scope.clone()];
+    let only_native: &[Scope] = std::slice::from_ref(&native.scope);
+    let only_flatpak: &[Scope] = std::slice::from_ref(&flatpak.scope);
     let both: &[Scope] = &[native.scope.clone(), flatpak.scope.clone()];
     inventory::context_current(&native, only_native).unwrap();
     inventory::context_current(&flatpak, only_flatpak).unwrap();
