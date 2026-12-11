@@ -6,7 +6,8 @@ name: CodeQL
 # Difference: on pull requests the Rust analysis (about 43 minutes, no
 # incremental database) runs only when the change can affect the Rust build;
 # scripts/codeql-rust-relevant.sh decides and scans whenever unsure. Every
-# other language is always analysed, and pushes to main and the weekly
+# other language is analysed on a pull request only when one of its files changed
+# (the job still reports success), and pushes to main and the weekly
 # schedule always run the full set.
 
 on:
@@ -73,18 +74,54 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
       security-events: write
     strategy:
       fail-fast: false
       matrix:
         language: [actions, c-cpp, javascript-typescript, python]
     steps:
-      - uses: actions/checkout@v5
-      - uses: github/codeql-action/init@v4
+      # On a pull request only the languages whose files changed are analysed;
+      # the job still runs and reports success, so the required check
+      # "Analyze (<language>)" is always present. pushes to main, the weekly
+      # schedule, merge groups and manual runs always analyse every language.
+      - id: scope
+        name: Did this pull request change ${{ matrix.language }} files?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          analyse=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            if ! files=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename'); then
+              echo "::warning::could not list the changed files; analysing"
+            else
+              case "$LANGUAGE" in
+                actions) pattern='^(\.github/(workflows|actions)/|action\.ya?ml$)' ;;
+                c-cpp) pattern='\.(c|h|cc|cpp|cxx|hh|hpp|hxx)$' ;;
+                javascript-typescript) pattern='\.(js|jsx|mjs|cjs|ts|tsx|mts|cts)$|(^|/)package(-lock)?\.json$' ;;
+                python) pattern='\.(py|pyi)$|(^|/)(requirements[^/]*\.txt|pyproject\.toml|setup\.py)$' ;;
+                *) pattern='.' ;;
+              esac
+              if ! grep -Eq "$pattern" <<<"$files"; then analyse=false; fi
+            fi
+          fi
+          echo "analyse=$analyse" >> "$GITHUB_OUTPUT"
+          if [[ "$analyse" == false ]]; then
+            echo "::notice::No ${LANGUAGE} file changed in this pull request: analysis skipped. main and the weekly schedule scan every language."
+          fi
+      - if: steps.scope.outputs.analyse == 'true'
+        uses: actions/checkout@v5
+      - if: steps.scope.outputs.analyse == 'true'
+        uses: github/codeql-action/init@v4
         with:
           languages: ${{ matrix.language }}
           build-mode: none
-      - uses: github/codeql-action/analyze@v4
+      - if: steps.scope.outputs.analyse == 'true'
+        uses: github/codeql-action/analyze@v4
         with:
           category: /language:${{ matrix.language }}
 
