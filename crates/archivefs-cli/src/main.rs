@@ -5329,6 +5329,34 @@ fn run_library_forget_missing_with(
     }
     let database = Database::open_catalogue_health_read_only(database_path)?;
     let plan = forget_plan(&database, database_path, roots, &scope)?;
+    if json && !scope.ids.is_empty() {
+        // The chosen entries only: what would be forgotten, and what is kept and why.
+        let chosen = plan.selection().cloned().unwrap_or_default();
+        let entries: Vec<_> = plan
+            .entries
+            .iter()
+            .filter(|entry| chosen.contains(&entry.archive_id))
+            .collect();
+        let will_forget: Vec<i64> = plan.removable().map(|entry| entry.archive_id).collect();
+        let not_forgotten: Vec<_> = plan
+            .selected_but_not_removable()
+            .into_iter()
+            .map(|(id, classification)| {
+                serde_json::json!({
+                    "archive_id": id,
+                    "classification": classification,
+                    "reason": not_forgotten_reason(classification),
+                })
+            })
+            .collect();
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "plan": plan.token(),
+            "selection": chosen,
+            "will_forget": will_forget,
+            "not_forgotten": not_forgotten,
+            "entries": entries,
+        }))? + "\n");
+    }
     if json {
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
             "counts": plan.counts,
@@ -8367,6 +8395,35 @@ mod tests {
             std::fs::read(&database_path).unwrap(),
             before,
             "a preview changes nothing"
+        );
+        // --id with --json describes the chosen entries, not the whole library.
+        let json_out = run_library_forget_missing_with(
+            &database_path,
+            &[],
+            false,
+            None,
+            true,
+            ForgetScope {
+                ids: vec![7, 999],
+                ..ForgetScope::default()
+            },
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(
+            value["selection"],
+            serde_json::json!([7, 999]),
+            "{json_out}"
+        );
+        assert_eq!(value["will_forget"], serde_json::json!([]), "{json_out}");
+        assert_eq!(
+            value["not_forgotten"].as_array().unwrap().len(),
+            2,
+            "{json_out}"
+        );
+        assert!(
+            value.get("counts").is_none(),
+            "no whole-library counts: {json_out}"
         );
     }
 
