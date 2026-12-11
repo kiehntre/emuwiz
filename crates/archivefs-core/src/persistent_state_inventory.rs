@@ -198,6 +198,26 @@ impl std::fmt::Display for PersistentStateInventoryError {
 
 impl std::error::Error for PersistentStateInventoryError {}
 
+impl PersistentStateInventory {
+    /// A file that is a memory card is listed as that card, not also as an
+    /// ordinary save: when a broader root (a saves folder) and a card root
+    /// reach the same file, the card record wins. Saves inside the card
+    /// (which carry the card as their container) are kept.
+    pub fn keep_cards_as_cards(&mut self) {
+        let cards: std::collections::BTreeSet<PathBuf> = self
+            .records
+            .iter()
+            .filter(|record| record.state_type == PersistentStateType::MemoryCard)
+            .map(|record| record.path.clone())
+            .collect();
+        self.records.retain(|record| {
+            record.state_type == PersistentStateType::MemoryCard
+                || record.container_path.is_some()
+                || !cards.contains(&record.path)
+        });
+    }
+}
+
 pub fn inventory_persistent_state(roots: &[PersistentStateRoot]) -> PersistentStateInventory {
     let mut inventory = PersistentStateInventory {
         records: Vec::new(),

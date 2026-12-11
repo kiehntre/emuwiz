@@ -59,28 +59,54 @@ fn every_card_the_memory_cards_page_finds_is_a_card_in_the_inventory() {
 }
 
 #[test]
-fn a_card_an_existing_root_already_covers_is_not_listed_twice() {
+fn a_card_inside_a_broader_root_is_one_card_not_a_save_and_a_card() {
     let temp = tempfile::tempdir().unwrap();
     let saves = temp.path().join("saves");
     fs::create_dir_all(&saves).unwrap();
     write_ps1_card(&saves.join("Covered.srm"));
-    let elsewhere = temp.path().join("elsewhere");
-    fs::create_dir_all(&elsewhere).unwrap();
-    write_ps1_card(&elsewhere.join("Loose.srm"));
 
-    let mut found = find_cards_in(&saves, Some("RetroArch"));
-    found.extend(find_cards_in(&elsewhere, Some("RetroArch")));
-    let existing = vec![PersistentStateRoot::configured(
+    let found = find_cards_in(&saves, Some("RetroArch"));
+    // A saves folder root with no type hint, as a remembered root would be.
+    let broad = vec![PersistentStateRoot::configured(
         StateEmulator::RetroArch,
         &saves,
         None,
     )];
-    let added = card_state_roots(&found, &existing);
-    assert_eq!(added.len(), 1, "only the card no root covers is added");
-    assert!(added[0].path.ends_with("Loose.srm"));
+    let before = inventory_persistent_state(&broad);
+    assert!(
+        before
+            .records
+            .iter()
+            .all(|record| record.state_type != PersistentStateType::MemoryCard),
+        "the broad root alone lists no card (what the Save Centre showed)"
+    );
+    let mut roots = broad.clone();
+    roots.extend(card_state_roots(&found, &broad));
+    assert_eq!(
+        roots.len(),
+        2,
+        "the card is added even under a broader root"
+    );
+    let mut inventory = inventory_persistent_state(&roots);
+    inventory.keep_cards_as_cards();
+    let at_path: Vec<_> = inventory
+        .records
+        .iter()
+        .filter(|record| record.path.ends_with("Covered.srm"))
+        .collect();
+    assert_eq!(at_path.len(), 1, "one entry for the file: {at_path:?}");
+    assert_eq!(at_path[0].state_type, PersistentStateType::MemoryCard);
+}
 
-    let mut all = existing;
-    all.extend(added);
-    let listed = card_records(&all);
-    assert_eq!(listed.len(), 2, "each card once: {listed:?}");
+#[test]
+fn a_card_that_is_already_its_own_root_is_not_added_again() {
+    let temp = tempfile::tempdir().unwrap();
+    write_ps1_card(&temp.path().join("One.srm"));
+    let found = find_cards_in(temp.path(), Some("RetroArch"));
+    let own = vec![PersistentStateRoot::configured(
+        StateEmulator::RetroArch,
+        &found[0].path,
+        Some(PersistentStateType::MemoryCard),
+    )];
+    assert!(card_state_roots(&found, &own).is_empty());
 }

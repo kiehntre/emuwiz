@@ -30,9 +30,11 @@ const PS1_CARD: u64 = ps1_memcard::CAPACITY as u64;
 
 /// Roots that make the persistent-state inventory (Save Centre) list the very
 /// cards this search found, so the two pages cannot disagree about which
-/// cards exist. A card an existing root already covers (the same file, or a
-/// folder holding it) is skipped, so nothing is listed twice. Card folders
-/// (PCSX2's folder format) are left to the Memory cards page.
+/// cards exist. A card that is already a root of its own is skipped. A broader
+/// root that merely contains a card (a RetroArch saves folder) lists it as a
+/// plain save, so the card is still added here and
+/// `PersistentStateInventory::keep_cards_as_cards` removes that duplicate.
+/// Card folders (PCSX2's folder format) are left to the Memory cards page.
 pub fn card_state_roots(
     cards: &[FoundCard],
     existing: &[PersistentStateRoot],
@@ -42,11 +44,11 @@ pub fn card_state_roots(
         if card.format == CardFormat::Pcsx2Folder {
             continue;
         }
-        let covered = existing
+        if existing
             .iter()
             .chain(added.iter())
-            .any(|root| card.path.starts_with(&root.path));
-        if covered {
+            .any(|root| root.path == card.path)
+        {
             continue;
         }
         let emulator = match card.emulator.as_deref() {

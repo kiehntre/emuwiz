@@ -1353,6 +1353,7 @@ fn execute(id: u64, command: Command, answers: &Sender<Event>) -> Result<Payload
             #[allow(unused_mut)]
             let mut inventory =
                 archivefs_core::sram_provenance::inventory_with_sram_origins(&roots);
+            inventory.keep_cards_as_cards();
             // States EmuWiz saw written while it ran a game are tied to it.
             #[cfg(not(test))]
             if let Ok(records) = archivefs_core::save_library::state_origin::default_record_root() {
