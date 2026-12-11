@@ -415,7 +415,7 @@ fn a_question_about_the_ticked_game_reaches_the_model_with_the_games_identity_an
         sent.contains("\"verified\":false"),
         "an unverified game is not sent as verified: {sent}"
     );
-    let text = shown_text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    let text = answer_text(&frame(&context, &mut app, [1280.0, 1400.0]));
     assert!(text.contains("The fake model answers."), "{text}");
     assert!(
         text.contains("1 finding(s) recorded for this exact file"),
@@ -437,7 +437,7 @@ fn a_question_that_cannot_be_answered_says_why_in_plain_words() {
         settle();
         frame(&context, &mut app, [1280.0, 1400.0]);
     }
-    let text = shown_text(&frame(&context, &mut app, [1280.0, 1400.0]));
+    let text = answer_text(&frame(&context, &mut app, [1280.0, 1400.0]));
     assert!(text.contains("Could not answer"), "{text}");
     assert!(text.contains("Could not reach the model server"), "{text}");
     assert!(!app.rosetta.asking, "the box is usable again");
@@ -478,4 +478,22 @@ fn the_game_last_open_in_emuwiz_is_the_game_a_question_is_about() {
     settle();
     let sent = std::fs::read_to_string(dir.path().join("ask.json")).unwrap();
     assert!(sent.contains("Comix Zone (USA).md"), "{sent}");
+}
+
+fn answer_text(output: &egui::FullOutput) -> String {
+    fn collect(shape: &egui::epaint::Shape, text: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                text.push_str(t.galley.text());
+                text.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, text)),
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    for clipped in &output.shapes {
+        collect(&clipped.shape, &mut text);
+    }
+    text
 }
