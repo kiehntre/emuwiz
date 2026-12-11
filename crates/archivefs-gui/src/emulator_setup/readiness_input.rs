@@ -1669,12 +1669,29 @@ impl ReadinessSources<'_> {
                     firmware: archivefs_core::launch::FirmwareReadiness::NotRequired,
                 }),
         );
-        let stella_roots =
+        let mut stella_roots =
             archivefs_core::patch_manager::StellaProfileDiscoveryRoots::from_environment();
+        // A remembered "Use this installation" choice is evidence for
+        // discovery; the native preflight still checks the same exact path.
+        if let Some(executable) = self
+            .readiness
+            .emulator_setup_overrides
+            .executable(crate::emulator_setup_overrides::OverridableEmulator::Stella)
+        {
+            stella_roots
+                .explicit_executables
+                .push(executable.to_path_buf());
+        }
         standalone_profiles.extend(
             archivefs_core::patch_manager::discover_stella_profiles(&stella_roots)
                 .profiles
                 .iter()
+                // No Stella program found is "no emulator", not an emulator
+                // that is "found but incomplete": only a usable one is offered.
+                .filter(|profile| {
+                    archivefs_core::patch_manager::resolve_stella_native_launch_binding(profile)
+                        .is_ok()
+                })
                 .map(|profile| archivefs_core::launch::StandaloneProfileInput {
                     adapter_id: "stella",
                     profile_id: profile.profile_id.clone(),
@@ -1998,6 +2015,14 @@ impl ReadinessSources<'_> {
                 &content,
                 focused,
             );
+            // Stella opens a ZIP holding one Atari 2600 cartridge as it is
+            // (its Play re-checks the member first), so it is the second
+            // standalone exception.
+            let stella_zip = crate::emulator_setup::stella_zip::stages_zipped_atari_2600(
+                &identity_status,
+                &content,
+                focused,
+            );
             for candidate in &mut plan.candidates {
                 if matches!(
                     candidate.target,
@@ -2010,6 +2035,14 @@ impl ReadinessSources<'_> {
                             ..
                         }
                     ))
+                    && !(stella_zip
+                        && matches!(
+                            candidate.target,
+                            archivefs_core::launch::LaunchTarget::Standalone {
+                                adapter_id: "stella",
+                                ..
+                            }
+                        ))
                 {
                     candidate.readiness = archivefs_core::launch::LaunchReadiness::Blocked;
                     candidate
@@ -2878,7 +2911,6 @@ mod identity_reason_tests {
     #[test]
     fn loose_files_a_cartridge_identity_check_does_not_read_are_an_unsupported_format() {
         for (path, platform, name) in [
-            ("/g/a.bin", IdentityPlatform::Atari2600, "Atari 2600"),
             ("/g/a.bin", IdentityPlatform::Atari5200, "Atari 5200"),
             ("/g/a.rom", IdentityPlatform::Atari7800, "Atari 7800"),
             ("/g/a.bin", IdentityPlatform::AtariLynx, "Atari Lynx"),
@@ -2889,10 +2921,15 @@ mod identity_reason_tests {
                 "{path}"
             );
         }
-        assert_eq!(
-            reason("/g/a.a26", IdentityPlatform::Atari2600, None),
-            R::NotConfirmed
-        );
+        // Atari 2600 is the exception: its loose .bin/.rom/.a26 are read by the
+        // identity check, so none of them is an unsupported format.
+        for path in ["/g/a.a26", "/g/a.bin", "/g/a.rom"] {
+            assert_eq!(
+                reason(path, IdentityPlatform::Atari2600, None),
+                R::NotConfirmed,
+                "{path}"
+            );
+        }
     }
 
     #[test]
