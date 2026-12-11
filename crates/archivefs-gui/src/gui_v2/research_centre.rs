@@ -199,7 +199,10 @@ impl App {
             verified: g.dat_exact.is_some(),
             ..Default::default()
         };
-        let file_sha1 = super::known_discoveries_view::game_sha1(g);
+        // The file's SHA-1, for an exact Museum match: the one saved with the game's catalogue check, else (nothing saved) the existing
+        // Hasheous-check reader works it out from this one file on the worker. It is not saved and is never identity evidence.
+        let saved_sha1 = super::known_discoveries_view::game_sha1(g);
+        let basis = super::hasheous_check::availability(g);
         // The earlier answered turns of this conversation go along, so a follow-up can refer back to them.
         let history: Vec<(String, String)> = r
             .thread
@@ -215,6 +218,24 @@ impl App {
         r.spawn(ctx, move |b| {
             let mut about = about;
             // The Museum list is a few MB: read it here on the worker, with the Cheats Centre's own loader and matching.
+            let (file_sha1, how) = match saved_sha1 {
+                Some(sha1) => (Some(sha1), "catalogue check".to_string()),
+                None => match super::hasheous_check::work_out_sha1(
+                    &basis,
+                    &*super::hasheous_check::configured_roots(),
+                    &std::sync::atomic::AtomicBool::new(false),
+                    &|_| {},
+                ) {
+                    Ok(worked) => (Some(worked.sha1), "read just now".to_string()),
+                    Err(super::hasheous_check::Refusal::Reason(why)) => {
+                        (None, format!("unavailable: {why}"))
+                    }
+                    Err(super::hasheous_check::Refusal::Cancelled) => {
+                        (None, "unavailable: cancelled".to_string())
+                    }
+                },
+            };
+            about.hash = how;
             archivefs_core::rosetta_bridge::attach_museum_findings(
                 &mut about,
                 file_sha1.as_deref(),
@@ -336,13 +357,18 @@ impl App {
                     wrapped(
                         ui,
                         format!(
-                            "Based on: the game's identity ({}); {} finding(s) recorded for this exact file; {} for the same game name only (not applied); emulator tools for this system: {}. Model {} answered in {:.0}s. Nothing was changed.",
+                            "Based on: the game's identity ({}); {} finding(s) matched to this exact file by its SHA-1 ({}); {} for the same game name only (not applied); emulator tools for this system: {}. Model {} answered in {:.0}s. Nothing was changed.",
                             if g.verified {
                                 "exact catalogue match"
                             } else {
                                 "not verified"
                             },
                             g.exact,
+                            if g.hash.is_empty() {
+                                "no hash"
+                            } else {
+                                g.hash.as_str()
+                            },
                             g.same_game,
                             if g.emulator { "yes" } else { "none yet" },
                             a.model,

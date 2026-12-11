@@ -68,7 +68,7 @@ def main(a):
         try: res = P.ask(p, d.get('question', ''), ctx['text'], d.get('history') or [])
         except P.AskError as e: out({'ask_error': str(e)})
         except Exception as e: fail(P.redact(f'{type(e).__name__}: {e}', p))
-        res['grounded'] = {k: ctx[k] for k in ('exact', 'same_game', 'emulator', 'verified')}
+        res['grounded'] = {k: ctx[k] for k in ('exact', 'same_game', 'emulator', 'verified', 'hash')}
         out(res)
     if cmd == 'systems': out({'systems': {k: {'supported': v[0], 'reason': v[1]} for k, v in SYSTEMS.items()}})
     if cmd == 'job-start':

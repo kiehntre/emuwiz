@@ -556,3 +556,45 @@ fn answer_text(output: &egui::FullOutput) -> String {
     }
     text
 }
+
+/// Asks one question and returns the text the fake bridge received.
+fn ask_and_read(app: &mut super::App, context: &egui::Context, dir: &Path) -> String {
+    app.rosetta.question = "Does it have a hidden menu?".into();
+    frame(context, app, [1280.0, 1400.0]);
+    app.rosetta.ask_profile = "home".into();
+    app.send_question(context);
+    for _ in 0..6 {
+        settle();
+        frame(context, app, [1280.0, 1400.0]);
+    }
+    std::fs::read_to_string(dir.join("ask.json")).unwrap()
+}
+
+#[test]
+fn the_games_saved_sha1_is_what_matches_museum_findings_and_is_said_to_come_from_its_catalogue_check()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    let mut library = (*app.library).clone();
+    library.games[0].saved_hashes = Some(
+        archivefs_core::dat::library_identity_summary::LibraryItemHashes {
+            sha1: Some("e8747eefdf61172be9da8787ba5be447ec73180f".into()),
+            ..Default::default()
+        },
+    );
+    app.library = std::sync::Arc::new(library);
+    let sent = ask_and_read(&mut app, &context, dir.path());
+    assert!(sent.contains("\"hash\":\"catalogue check\""), "{sent}");
+}
+
+#[test]
+fn a_game_with_no_saved_hash_that_cannot_be_read_is_asked_about_without_claiming_an_exact_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = ask_app(dir.path(), &context);
+    // /library/Comix Zone (USA).md does not exist: the shared reader refuses it, and the question still goes
+    let sent = ask_and_read(&mut app, &context, dir.path());
+    assert!(sent.contains("\"hash\":\"unavailable"), "{sent}");
+    assert!(!sent.contains("\"fit\":\"exact\""), "{sent}");
+}

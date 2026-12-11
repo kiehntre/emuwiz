@@ -128,6 +128,7 @@ def grounding(game):
     lines = ['Game: %s' % title, 'System: %s' % (plat or 'unknown'), 'File: %s' % (fname or 'unknown')]
     if game.get('size'): lines.append('File size: %s bytes' % game['size'])
     lines.append('Identity: %s' % ('verified against a catalogue (exact file match)' if game.get('verified') else 'not verified against a catalogue; treat the title as a label only'))
+    if game.get('hash'): lines.append('File hash used to match findings: %s.' % game['hash'])
     notes = _notes(game.get('findings'))
     if game.get('museum') in ('missing', 'unreadable'):
         lines.append('Findings: the Museum list could not be read on this computer (%s), so what is known about this game could not be looked up. Do not say that nothing is known.' % game['museum'])
@@ -142,4 +143,4 @@ def grounding(game):
         emu = 'No research tools are wired in for this system yet, so nothing can be tested in an emulator here.'
     lines.append(emu)
     return {'text': '\n'.join(lines), 'exact': len(notes['exact']), 'same_game': len(notes['same_game']), 'emulator': system in PROFILES,
-            'verified': bool(game.get('verified'))}
+            'verified': bool(game.get('verified')), 'hash': str(game.get('hash') or '')}

@@ -316,6 +316,9 @@ pub struct AskGame {
     pub findings: Vec<AskFinding>,
     /// "loaded", "missing" or "unreadable": whether the Museum list could be read, so "no findings" is not mistaken for "not looked up".
     pub museum: String,
+    /// Where the file's SHA-1 used to match the Museum list came from: "catalogue check" (saved with the game), "read just now"
+    /// (worked out from this file for this question) or "unavailable: <why>". Never a verification of the game's identity.
+    pub hash: String,
 }
 
 /// One entry of the person's Museum list that names this game. `fit` says how far it can be trusted for this very file:
@@ -389,6 +392,8 @@ pub fn attach_museum_findings(game: &mut AskGame, file_sha1: Option<&str>) {
 /// What was used to answer, so the window can say what the answer rests on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Grounding {
+    #[serde(default)]
+    pub hash: String,
     #[serde(default)]
     pub exact: u64,
     #[serde(default)]
