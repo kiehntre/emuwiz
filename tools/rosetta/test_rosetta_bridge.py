@@ -131,6 +131,13 @@ class Ask(unittest.TestCase):
         self.assertEqual(r['grounded']['exact'], 0); self.assertEqual(r['grounded']['same_game'], 1)
         self.assertIn('NOT shown to apply', json.dumps(self.seen[-1])); self.assertIn('none.', json.dumps(self.seen[-1]))
 
+    def test_a_loose_files_name_with_region_and_extension_still_finds_the_same_game_but_only_as_unverified(self):
+        d = {'profile': {'name': 'p', 'base_url': 'http://127.0.0.1:%d/v1' % self.port, 'model': 'm'}, 'question': 'q',
+             'game': {'title': 'Other Game (USA).md', 'platform': 'MegaDrive', 'file_name': 'Other Game (USA).md', 'system': 'megadrive', 'size': 1, 'verified': False}}
+        r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'ask'], input=json.dumps(d), capture_output=True, text=True, env=self.env)
+        g = json.loads(r.stdout.strip().splitlines()[-1])['grounded']
+        self.assertEqual((g['exact'], g['same_game']), (0, 1))
+
     def test_plain_failures(self):
         self.assertIn('No model is chosen', self.ask(model='')['ask_error'])
         self.assertIn('Type a question', self.ask(question='  ')['ask_error'])

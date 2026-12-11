@@ -2,7 +2,7 @@
 and the wording the model sees. The engine (local_researcher.py, local_experiment.py, rosetta_job.py) is the same for every system;
 adding a system means adding a profile here, a disassembler and an emulator wrapper with the md.py interface (run, image, cheat, r8/w8, ram dump).
 The Mega Drive profile carries exactly the values the engine always used."""
-import copy, json, os
+import copy, json, os, re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # the research folder this file sits in (tools/..)
 
@@ -103,6 +103,15 @@ def digest(g):
     return '\n'.join(lines)
 
 
+def _base(name):
+    """A game's name without its file extension and without (region)/[tag] groups, lower case: 'Fixture Quest (USA).md' and 'Fixture Quest' compare equal."""
+    n = str(name or '').strip()
+    base, dot, ext = n.rpartition('.')
+    if dot and 1 <= len(ext) <= 4 and ' ' not in ext: n = base
+    n = re.sub(r'[\(\[][^\)\]]*[\)\]]', ' ', n)
+    return ' '.join(n.lower().split())
+
+
 def _catalogue_notes(system, title, file_name):
     """What the collection already holds for this game: {'exact': [...], 'same_game': [...]}. A note counts as 'exact' only when it lists
     this very file name; a note that only names the same game is kept apart and is never presented as true for this file."""
@@ -121,7 +130,7 @@ def _catalogue_notes(system, title, file_name):
             if not isinstance(item, dict): continue
             line = '%s [%s]' % (str(item.get('title') or item.get('name') or 'finding')[:120], str(item.get('status') or 'not verified')[:40])
             if file_name and file_name in files: out['exact'].append(line)
-            elif title and str(d.get('game', '')).strip().lower() == title.strip().lower(): out['same_game'].append(line)
+            elif title and _base(d.get('game', '')) and _base(d.get('game', '')) == _base(title): out['same_game'].append(line)
     return out
 
 
