@@ -337,6 +337,21 @@ fn an_aliased_own_profile_entry_still_fails_closed() {
     assert!(!f.isolated());
 }
 
+/// An XDG variable set to its own default location names the same folder
+/// twice; that is one folder, not an alias, so a separate profile is still
+/// recognised (a distinct path to the same inode is refused, as above).
+#[test]
+fn the_same_own_root_named_twice_is_one_root_not_an_alias() {
+    let f = Fixture::new();
+    let home = f.ours.path();
+    let env: Environment = vec![
+        ("HOME".into(), home.into()),
+        ("XDG_CONFIG_HOME".into(), home.join(".config").into()),
+        ("XDG_DATA_HOME".into(), home.join(".local/share").into()),
+    ];
+    assert!(isolated(f.table.path(), 4_800_002, &env, || {}).is_some());
+}
+
 /// The folders that hold journals and Undo records stay fully inspected even
 /// though the rest of the own profile is not walked.
 #[test]

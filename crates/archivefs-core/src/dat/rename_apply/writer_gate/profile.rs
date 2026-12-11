@@ -216,7 +216,14 @@ fn state(roots: &[PathBuf]) -> Option<State> {
 fn own_state(roots: &[PathBuf]) -> Option<State> {
     let paths: Vec<_> = roots.iter().map(|p| resolved(p)).collect::<Option<_>>()?;
     let mut identities = HashSet::new();
+    let mut visited = HashSet::new();
     for path in &paths {
+        // The same folder named twice (an XDG variable set to its default
+        // location) is one folder; two different names for one inode are
+        // still refused below.
+        if !visited.insert(path.clone()) {
+            continue;
+        }
         let m = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
