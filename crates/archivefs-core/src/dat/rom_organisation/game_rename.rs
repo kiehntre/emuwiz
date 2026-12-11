@@ -838,9 +838,10 @@ fn recheck_preview(
         // No playlist or cue added since the preview may name a member of
         // this set from outside it.
         for (old, _) in &set.members {
-            if let Some(referrer) = referencing_sidecar(old, &preview.source_root)?
-                && referrer != preview.source
-                && !set.members.iter().any(|(member, _)| *member == referrer)
+            if let Some(referrer) =
+                referencing_sidecar_except(old, &preview.source_root, &|sheet| {
+                    sheet == preview.source || set.members.iter().any(|(member, _)| member == sheet)
+                })?
             {
                 return Err(format!(
                     "{} now names {}, which belongs to this set, so the set was not renamed. Preview again. Nothing was changed.",
@@ -2263,13 +2264,23 @@ pub(crate) fn owning_source_root_in(
 /// A `.cue`/`.m3u`/`.m3u8`/`.gdi` in the game's folder, or in any folder
 /// above it up to and including the library folder, whose text names it.
 fn referencing_sidecar(source: &Path, source_root: &Path) -> Result<Option<PathBuf>, String> {
+    referencing_sidecar_except(source, source_root, &|_| false)
+}
+
+/// [`referencing_sidecar`] skipping the sheets `ignore` accepts (a set's own),
+/// so a sheet from outside the set is found even when one of its own sorts first.
+fn referencing_sidecar_except(
+    source: &Path,
+    source_root: &Path,
+    ignore: &dyn Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, String> {
     let Some(name) = source.file_name() else {
         return Ok(None);
     };
     let name = name.to_string_lossy().to_lowercase();
     let mut folder = source.parent();
     while let Some(dir) = folder {
-        if let Some(found) = sidecar_in(dir, source, &name)? {
+        if let Some(found) = sidecar_in(dir, source, &name, ignore)? {
             return Ok(Some(found));
         }
         if dir == source_root || !dir.starts_with(source_root) {
@@ -2280,10 +2291,15 @@ fn referencing_sidecar(source: &Path, source_root: &Path) -> Result<Option<PathB
     Ok(None)
 }
 
-fn sidecar_in(folder: &Path, source: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+fn sidecar_in(
+    folder: &Path,
+    source: &Path,
+    name: &str,
+    ignore: &dyn Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, String> {
     Ok(super::run_cache::sidecars(folder)?
         .iter()
-        .find(|(path, text)| path != source && text.contains(name))
+        .find(|(path, text)| path != source && !ignore(path) && text.contains(name))
         .map(|(path, _)| path.clone()))
 }
 
