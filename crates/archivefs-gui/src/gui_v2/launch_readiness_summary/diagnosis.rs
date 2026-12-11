@@ -370,6 +370,13 @@ pub(crate) fn findings_for(candidate: &LaunchCandidate) -> Vec<Finding> {
         LaunchTarget::RetroArchCore { platform_id, .. } if platform_id.starts_with("Amiga") => {
             Some(RETROARCH_AMIGA)
         }
+        // An arcade game's RetroArch (FBNeo/MAME core) option reads its files
+        // from the same MAME catalogue, so its reasons are the arcade ones.
+        LaunchTarget::RetroArchCore { platform_id, .. }
+            if platform_id.eq_ignore_ascii_case("arcade") =>
+        {
+            Some("mame")
+        }
         LaunchTarget::RetroArchCore { .. } => None,
     };
     // One finding per cause. The first blocker with exact words speaks for

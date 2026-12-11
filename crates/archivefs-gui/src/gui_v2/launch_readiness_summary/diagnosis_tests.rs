@@ -983,3 +983,29 @@ fn arcade_findings_name_the_catalogue_not_a_missing_file() {
     ));
     assert_eq!(other[0].cause, Cause::GameFileUnavailable);
 }
+
+/// The Browse & Play card of a real arcade game is spoken for by its
+/// RetroArch arcade-core option as often as by standalone MAME; both name the
+/// catalogue, never a missing file.
+#[test]
+fn an_arcade_retroarch_option_also_names_the_catalogue_not_a_missing_file() {
+    let mut candidate = blocked(
+        &[LaunchBlockerKind::ContentNotResolved],
+        None,
+        FirmwareReadiness::NotRequired,
+    );
+    candidate.target = LaunchTarget::RetroArchCore {
+        profile: ProfileRef {
+            profile_kind: ProfileKind::Native,
+            scope: ProfileScope::User,
+        },
+        core_stem: "fbneo_libretro".into(),
+        platform_id: "Arcade",
+    };
+    let findings = super::diagnosis::findings_for(&candidate);
+    assert_eq!(findings[0].title, "A MAME catalogue needs setting up");
+    assert_eq!(
+        findings[0].fix,
+        Some(ReadinessAction::SetUpArcadeVerification)
+    );
+}
