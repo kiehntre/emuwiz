@@ -26,6 +26,10 @@ def supported():
     return out
 
 
+def game_path(gdir, game):
+    """The file a job game names: an absolute path as is (the system's games folder may be unset), else a name inside that folder."""
+    return game if os.path.isabs(game) else os.path.join(gdir, game)
+
 def games_dir(system):
     """Folder holding this system's game files, from research/game-folders.json ({"snes": "/path"}); None when not set. Bare game names are looked
     up there; a game given as an absolute path (from Blue's library) needs no folder."""

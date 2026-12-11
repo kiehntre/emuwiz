@@ -148,6 +148,13 @@ fn install_files(collection: &Path, files: &[(&str, &str)]) -> Result<HelperUpda
             Ok(old) if old == *text => {}
             Ok(_) if replace_differing => todo.push((name, text, true)),
             Ok(_) => {}
+            // Not UTF-8 (or unreadable) is not the same as missing: the person's file is there, so replacing it needs the same
+            // .previous backup, and only when the helper is older.
+            Err(_) if tools.join(name).exists() => {
+                if replace_differing {
+                    todo.push((name, text, true));
+                }
+            }
             Err(_) => todo.push((name, text, false)),
         }
     }
@@ -779,6 +786,19 @@ mod tests {
 
     fn read(dir: &tempfile::TempDir, name: &str) -> String {
         std::fs::read_to_string(dir.path().join("tools").join(name)).unwrap()
+    }
+
+    #[test]
+    fn an_older_helper_file_that_is_not_utf8_is_backed_up_not_treated_as_missing() {
+        let dir = helper_dir(Some(1));
+        let raw: &[u8] = &[0xff, 0xfe, b'm', b'i', b'n', b'e'];
+        std::fs::write(dir.path().join("tools/rosetta_providers.py"), raw).unwrap();
+        install_helper(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("tools/rosetta_providers.py.previous")).unwrap(),
+            raw,
+            "the person's undecodable file is kept byte for byte before it is replaced"
+        );
     }
 
     #[test]

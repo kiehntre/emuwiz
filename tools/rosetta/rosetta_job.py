@@ -65,7 +65,7 @@ def main(jobfile):
     # a game is a bare file name in the system's game folder, or an absolute path to a plain game file (from Blue's library)
     prof = RS.profile(job['system']); gdir = prof['games_dir']
     ok = lambda g: os.path.isfile(g) and not os.path.islink(g) if os.path.isabs(g) else bool(gdir) and g.endswith(prof['exts']) and os.sep not in g and os.path.isfile(os.path.join(gdir, g))
-    games = [g for g in job['games'] if ok(g) and os.path.getsize(g if os.path.isabs(g) else os.path.join(gdir, g)) <= 8 << 20]
+    games = [g for g in job['games'] if ok(g) and os.path.getsize(RS.game_path(gdir, g)) <= 8 << 20]
     profs = job.get('profiles', []) if mode != 'documented' else [None]
     if not games or not profs: sys.exit('nothing to do: choose at least one game' + ('' if mode == 'documented' else ' and one provider profile'))
     os.makedirs(RR.DIR, exist_ok=True)
@@ -78,7 +78,7 @@ def main(jobfile):
     event(ev='start', total=total, mode=mode, games=len(games), profiles=[p for p in profs if p])
     try:
         for fname in games:
-            sha = R.hashlib.sha1(open(os.path.join(gdir, fname), 'rb').read()).hexdigest()   # join keeps an absolute path as is
+            sha = R.hashlib.sha1(open(RS.game_path(gdir, fname), 'rb').read()).hexdigest()   # an absolute path works with no games folder set
             for pname in profs:
                 n += 1
                 if RR.os.path.exists(RR.STOP): raise RR.Stop()

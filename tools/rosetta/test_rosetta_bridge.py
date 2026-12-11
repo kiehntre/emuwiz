@@ -78,4 +78,11 @@ class CapabilityRecording(unittest.TestCase):
         self.P.capabilities(self.draft(base_url='http://127.0.0.1:8080/v1/'))   # a trailing slash is the same address
         self.assertTrue(self.P.get('home')['tools_ok'])
 
+class GamePaths(unittest.TestCase):
+    def test_an_absolute_game_path_needs_no_games_folder(self):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rosetta_systems as RS
+        self.assertEqual(RS.game_path(None, '/lib/Comix Zone (USA).md'), '/lib/Comix Zone (USA).md')
+        self.assertEqual(RS.game_path('/games', 'a.md'), '/games/a.md')
+
 if __name__ == '__main__': unittest.main()
