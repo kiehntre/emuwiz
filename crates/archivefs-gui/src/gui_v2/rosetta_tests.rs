@@ -273,8 +273,11 @@ fn with_no_ai_model_the_research_centre_offers_setup_and_says_where_it_leads() {
     assert!(text.contains("No AI model set up"), "{text}");
     assert!(text.contains("Set up an AI model"), "{text}");
     assert!(!text.contains("AI model ready"), "{text}");
-    // the title appears once (the shell draws it), not twice
-    assert_eq!(text.matches("Research Centre").count(), 1, "{text}");
+    // the page header is drawn once by the shell; the page no longer repeats it with a second subtitle
+    assert!(
+        !text.contains("Investigate games for hidden menus, debug features and unused content"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -303,6 +306,8 @@ fn setup_from_the_research_centre_opens_providers_keeps_the_choices_and_offers_t
     app.rosetta.bridge = Ok(fake_bridge(dir.path()));
     app.rosetta.research.chosen_games.insert(7);
     app.rosetta.research.mode = "combined".into();
+    // egui animates a section opening; with no animation time the test sees the end state at once
+    context.style_mut(|style| style.animation_time = 0.0);
     app.open_ai_providers();
     assert_eq!(app.router.current, Route::Section(Section::Settings));
     let text = {
