@@ -990,3 +990,34 @@ fn discover_scope_in(
 }
 #[cfg(test)]
 mod tests;
+
+/// The wording a save's origin is shown in. Records written before the
+/// wording was settled say "verified cartridge"; a file's checksum confirmed
+/// for tracking is not a catalogue verification, so every record reads the
+/// same: "game file confirmed" (catalogue verified and name hint only are
+/// separate statements about a game's identity).
+pub fn plain_origin_explanation(text: &str) -> String {
+    text.replace(
+        "this verified cartridge's SRAM",
+        "this confirmed game file's SRAM",
+    )
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::plain_origin_explanation;
+
+    #[test]
+    fn a_record_never_calls_a_checked_file_a_verified_game() {
+        let old = "Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session.";
+        let shown = plain_origin_explanation(old);
+        assert!(shown.starts_with("Blue observed this confirmed game file's SRAM"));
+        assert!(!shown.contains("verified"));
+        // New wording and unrelated text pass through unchanged.
+        assert_eq!(plain_origin_explanation(&shown), shown);
+        assert_eq!(
+            plain_origin_explanation("You confirmed it."),
+            "You confirmed it."
+        );
+    }
+}

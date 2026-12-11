@@ -1484,13 +1484,15 @@ fn record_card(ui: &mut egui::Ui, record: &PersistentStateRecord, row: RowContex
                 } else {
                     "Observed"
                 };
-                ui.label(&origin.explanation);
+                ui.label(archivefs_core::sram_provenance::plain_origin_explanation(
+                    &origin.explanation,
+                ));
                 ui.label(format!(
                     "{}: {}",
                     if origin.adopted.is_some() {
-                        "Game you confirmed it for, SHA-256"
+                        "Game you confirmed it for (SHA-256)"
                     } else {
-                        "Verified cartridge SHA-256"
+                        "Game file confirmed (SHA-256)"
                     },
                     origin.context.cartridge.sha256
                 ));
