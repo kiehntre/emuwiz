@@ -84,11 +84,8 @@ class Ask(unittest.TestCase):
         import http.server, threading
         self.root = tempfile.mkdtemp(prefix='rosetta-ask-test-')
         shutil.copytree(HERE, self.root + '/tools', ignore=shutil.ignore_patterns('__pycache__'))
-        cat = self.root + '/discoveries/catalogue/megadrive'; os.makedirs(cat)
-        json.dump({'system': 'megadrive', 'game': 'Test Game', 'files': [{'name': 'Test Game (USA).md'}],
-                   'discoveries': [{'title': 'Level select', 'status': 'verified_in_emulator'}]}, open(cat + '/test-game.json', 'w'))
-        json.dump({'system': 'megadrive', 'game': 'Other Game', 'files': [{'name': 'Other Game (Europe).md'}],
-                   'discoveries': [{'title': 'Sound test', 'status': 'unverified_lead'}]}, open(cat + '/other.json', 'w'))
+        self.findings = [{'title': 'Level select', 'tier': 'verified', 'kind': 'instruction', 'text': 'Hold A at the title screen.', 'fit': 'exact'},
+                         {'title': 'Sound test', 'tier': 'lead', 'kind': 'note', 'text': 'unconfirmed', 'fit': 'name_only'}]
         outer = self; outer.seen = []; outer.mode = 'ok'
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a): pass
@@ -103,19 +100,21 @@ class Ask(unittest.TestCase):
 
     def tearDown(self): self.srv.shutdown(); shutil.rmtree(self.root, ignore_errors=True)
 
-    def ask(self, model='m', port=None, file_name='Test Game (USA).md', question='What is hidden?', history=None):
+    def ask(self, model='m', port=None, file_name='Test Game (USA).md', question='What is hidden?', history=None, findings='default'):
         d = {'profile': {'name': 'p', 'base_url': 'http://127.0.0.1:%d/v1' % (port or self.port), 'model': model}, 'question': question,
-             'game': {'title': 'Test Game', 'platform': 'MegaDrive', 'file_name': file_name, 'system': 'megadrive', 'size': 524288, 'verified': True}}
+             'game': {'title': 'Test Game', 'platform': 'MegaDrive', 'file_name': file_name, 'system': 'megadrive', 'size': 524288, 'verified': True, 'findings': self.findings if findings == 'default' else findings}}
         if history: d['history'] = history
         r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'ask'], input=json.dumps(d), capture_output=True, text=True, env=self.env)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
-    def test_the_answer_is_grounded_in_the_exact_file_and_says_so(self):
+    def test_the_answer_is_grounded_in_the_museum_findings_for_the_exact_file_and_says_so(self):
         r = self.ask()
         self.assertEqual(r['answer'], 'It has a level select.')
-        self.assertEqual(r['grounded']['exact'], 1); self.assertEqual(r['grounded']['same_game'], 0); self.assertTrue(r['grounded']['emulator'])
+        self.assertEqual(r['grounded']['exact'], 1); self.assertEqual(r['grounded']['same_game'], 1); self.assertTrue(r['grounded']['emulator'])
         sent = json.dumps(self.seen[-1])
-        self.assertIn('Level select', sent); self.assertIn('Test Game (USA).md', sent); self.assertNotIn('Sound test', sent)
+        self.assertIn('Hold A at the title screen', sent)          # the finding's own content reaches the model
+        self.assertIn('NOT shown to apply', sent)                  # the name-only one is kept apart
+        self.assertNotIn('unconfirmed', sent)                      # and its text is not given as fact
 
     def test_earlier_turns_go_to_the_model_before_the_new_question(self):
         r = self.ask(question='And where?', history=[{'q': 'What is hidden?', 'a': 'A sound test.'}])
@@ -126,17 +125,10 @@ class Ask(unittest.TestCase):
         self.assertEqual(self.seen[-1]['messages'][2]['content'], 'A sound test.')
         self.assertIn('And where?', self.seen[-1]['messages'][3]['content'])
 
-    def test_a_note_for_a_different_file_is_never_offered_as_true_for_this_one(self):
-        r = self.ask(file_name='Test Game (Europe).md')           # same game name, other revision file: not an exact match
-        self.assertEqual(r['grounded']['exact'], 0); self.assertEqual(r['grounded']['same_game'], 1)
-        self.assertIn('NOT shown to apply', json.dumps(self.seen[-1])); self.assertIn('none.', json.dumps(self.seen[-1]))
-
-    def test_a_loose_files_name_with_region_and_extension_still_finds_the_same_game_but_only_as_unverified(self):
-        d = {'profile': {'name': 'p', 'base_url': 'http://127.0.0.1:%d/v1' % self.port, 'model': 'm'}, 'question': 'q',
-             'game': {'title': 'Other Game (USA).md', 'platform': 'MegaDrive', 'file_name': 'Other Game (USA).md', 'system': 'megadrive', 'size': 1, 'verified': False}}
-        r = subprocess.run([sys.executable, '-I', self.root + '/tools/rosetta_bridge.py', 'ask'], input=json.dumps(d), capture_output=True, text=True, env=self.env)
-        g = json.loads(r.stdout.strip().splitlines()[-1])['grounded']
-        self.assertEqual((g['exact'], g['same_game']), (0, 1))
+    def test_with_no_findings_it_says_none_and_never_invents_any(self):
+        r = self.ask(findings=[])
+        self.assertEqual((r['grounded']['exact'], r['grounded']['same_game']), (0, 0))
+        self.assertIn('none.', json.dumps(self.seen[-1]))
 
     def test_plain_failures(self):
         self.assertIn('No model is chosen', self.ask(model='')['ask_error'])

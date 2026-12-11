@@ -312,6 +312,78 @@ pub struct AskGame {
     pub size: Option<u64>,
     /// True only when the game's current catalogue evidence is an exact file match.
     pub verified: bool,
+    /// What the Museum list (the same list the Cheats Centre shows) holds for this game; see [`museum_findings`].
+    pub findings: Vec<AskFinding>,
+    /// "loaded", "missing" or "unreadable": whether the Museum list could be read, so "no findings" is not mistaken for "not looked up".
+    pub museum: String,
+}
+
+/// One entry of the person's Museum list that names this game. `fit` says how far it can be trusted for this very file:
+/// "exact" (its full SHA-1 is the file's), "possible" (only a partial hash fits), "name_only" (same title, nothing to compare)
+/// or "other_revision" (the hashes differ).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AskFinding {
+    pub title: String,
+    pub tier: String,
+    pub kind: String,
+    pub text: String,
+    pub fit: String,
+}
+
+/// The most entries sent with a question, and the longest text kept from one.
+const MAX_FINDINGS: usize = 12;
+const MAX_FINDING_TEXT: usize = 500;
+
+/// The Museum entries for one library game, found with the Cheats Centre's own matching ([`KnownDiscoveries::for_game`]), best fit
+/// first. Nothing is copied into another collection: the Research Centre and the Museum read the same list.
+pub fn museum_findings(
+    list: &crate::patch_manager::KnownDiscoveries,
+    platform: &str,
+    title: &str,
+    file_sha1: Option<&str>,
+) -> Vec<AskFinding> {
+    use crate::patch_manager::KnownFit;
+    list.for_game(platform, title, file_sha1)
+        .into_iter()
+        .take(MAX_FINDINGS)
+        .map(|e| AskFinding {
+            title: e.title.clone(),
+            tier: if e.tier.is_empty() {
+                e.status.clone()
+            } else {
+                e.tier.clone()
+            },
+            kind: e.kind.clone(),
+            text: e.text.chars().take(MAX_FINDING_TEXT).collect(),
+            fit: match e.fit(file_sha1) {
+                KnownFit::Exact => "exact",
+                KnownFit::Partial => "possible",
+                KnownFit::Unchecked => "name_only",
+                KnownFit::Other => "other_revision",
+            }
+            .to_string(),
+        })
+        .collect()
+}
+
+/// Fills in `findings` and `museum` from the Museum list in EmuWiz's data folder (the file the Cheats Centre loads). Reads a
+/// few MB, so call it from a worker thread, never the GUI thread.
+pub fn attach_museum_findings(game: &mut AskGame, file_sha1: Option<&str>) {
+    let path = crate::app_dirs::data_path("known-discoveries")
+        .ok()
+        .map(|p| p.join("index.json"))
+        .filter(|p| std::fs::symlink_metadata(p).is_ok());
+    let Some(path) = path else {
+        game.museum = "missing".into();
+        return;
+    };
+    match crate::patch_manager::load_known_discoveries(&path) {
+        Ok(list) => {
+            game.findings = museum_findings(&list, &game.platform, &game.title, file_sha1);
+            game.museum = "loaded".into();
+        }
+        Err(_) => game.museum = "unreadable".into(),
+    }
 }
 
 /// What was used to answer, so the window can say what the answer rests on.
@@ -640,6 +712,35 @@ impl RosettaBridge {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn museum_findings_use_the_museum_matching_and_never_call_a_name_match_exact() {
+        const SHA: &str = "e8747eefdf61172be9da8787ba5be447ec73180f";
+        let list = crate::patch_manager::parse_known_discoveries(
+            format!(
+                r#"{{"version":2,"entries":[
+              {{"id":"a","system":"Sega - Mega Drive - Genesis","game":"Comix Zone (USA)","tier":"verified","kind":"instruction","title":"Jukebox","text":"Options > Jukebox.","sha1":"{SHA}"}},
+              {{"id":"b","system":"Sega - Mega Drive - Genesis","game":"Comix Zone (USA)","tier":"lead","kind":"note","title":"Other copy","sha1":"0000000000000000000000000000000000000000"}},
+              {{"id":"c","system":"Sega - Mega Drive - Genesis","game":"Comix Zone (USA)","tier":"known_untested","kind":"code","title":"Published code"}},
+              {{"id":"d","system":"Sega - Mega Drive - Genesis","game":"Ristar (USA, Europe)","tier":"verified","title":"Other game"}}
+            ]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let found = museum_findings(&list, "MegaDrive", "Comix Zone (USA)", Some(SHA));
+        let fits: Vec<(&str, &str)> = found
+            .iter()
+            .map(|f| (f.title.as_str(), f.fit.as_str()))
+            .collect();
+        assert_eq!(fits[0], ("Jukebox", "exact"), "{fits:?}");
+        assert!(fits.contains(&("Other copy", "other_revision")), "{fits:?}");
+        assert!(fits.contains(&("Published code", "name_only")), "{fits:?}");
+        assert_eq!(found.len(), 3, "another game's entry is not included");
+        // without the file's hash nothing can be exact
+        let unknown = museum_findings(&list, "MegaDrive", "Comix Zone (USA)", None);
+        assert!(unknown.iter().all(|f| f.fit != "exact"), "{unknown:?}");
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 

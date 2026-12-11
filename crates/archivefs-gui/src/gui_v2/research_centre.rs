@@ -197,7 +197,9 @@ impl App {
             system: research_system_of(g).unwrap_or_default().to_string(),
             size: g.archive.size_bytes,
             verified: g.dat_exact.is_some(),
+            ..Default::default()
         };
+        let file_sha1 = super::known_discoveries_view::game_sha1(g);
         // The earlier answered turns of this conversation go along, so a follow-up can refer back to them.
         let history: Vec<(String, String)> = r
             .thread
@@ -211,6 +213,9 @@ impl App {
         r.asking_since = Some(std::time::Instant::now());
         r.pending = question.clone();
         r.spawn(ctx, move |b| {
+            let mut about = about;
+            // The Museum list is a few MB: read it here on the worker, with the Cheats Centre's own loader and matching.
+            archivefs_core::rosetta_bridge::attach_museum_findings(&mut about, file_sha1.as_deref());
             Ok(Reply::Answer(
                 b.ask(&profile, None, &question, &about, &history)
                     .map_err(|e| e.to_string()),

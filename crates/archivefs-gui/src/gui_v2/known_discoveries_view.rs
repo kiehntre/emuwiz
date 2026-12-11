@@ -426,7 +426,7 @@ fn explore_section(
 }
 
 /// The game's SHA-1 when a DAT match or a saved hash knows it.
-fn game_sha1(game: &Game) -> Option<String> {
+pub(super) fn game_sha1(game: &Game) -> Option<String> {
     [&game.dat_exact_hashes, &game.saved_hashes]
         .into_iter()
         .flatten()

@@ -103,34 +103,20 @@ def digest(g):
     return '\n'.join(lines)
 
 
-def _base(name):
-    """A game's name without its file extension and without (region)/[tag] groups, lower case: 'Fixture Quest (USA).md' and 'Fixture Quest' compare equal."""
-    n = str(name or '').strip()
-    base, dot, ext = n.rpartition('.')
-    if dot and 1 <= len(ext) <= 4 and ' ' not in ext: n = base
-    n = re.sub(r'[\(\[][^\)\]]*[\)\]]', ' ', n)
-    return ' '.join(n.lower().split())
+def _finding_line(f, with_text):
+    head = '%s [%s%s]' % (str(f.get('title') or 'finding')[:120], str(f.get('tier') or 'not verified')[:20], ', ' + str(f['kind'])[:20] if f.get('kind') else '')
+    text = ' '.join(str(f.get('text') or '').split())[:500]
+    return head + (': ' + text if with_text and text else '')
 
 
-def _catalogue_notes(system, title, file_name):
-    """What the collection already holds for this game: {'exact': [...], 'same_game': [...]}. A note counts as 'exact' only when it lists
-    this very file name; a note that only names the same game is kept apart and is never presented as true for this file."""
+def _notes(findings):
+    """The findings EmuWiz found for this game in the person's Museum list (the same list the Cheats Centre shows), already matched by EmuWiz:
+    'exact' = recorded for this very file (its full SHA-1 matches); everything else is the same game name only and is never presented as true for this file."""
     out = {'exact': [], 'same_game': []}
-    folder = os.path.join(ROOT, 'discoveries', 'catalogue', system or '_')
-    try: names = sorted(os.listdir(folder))
-    except OSError: return out
-    for n in names[:2000]:
-        if not n.endswith('.json'): continue
-        try:
-            with open(os.path.join(folder, n)) as f: d = json.load(f)
-        except Exception: continue
-        if not isinstance(d, dict) or not d.get('discoveries'): continue
-        files = [x.get('name') for x in d.get('files', []) if isinstance(x, dict)]
-        for item in d['discoveries'][:20]:
-            if not isinstance(item, dict): continue
-            line = '%s [%s]' % (str(item.get('title') or item.get('name') or 'finding')[:120], str(item.get('status') or 'not verified')[:40])
-            if file_name and file_name in files: out['exact'].append(line)
-            elif title and _base(d.get('game', '')) and _base(d.get('game', '')) == _base(title): out['same_game'].append(line)
+    for f in (findings or [])[:12]:
+        if not isinstance(f, dict): continue
+        if f.get('fit') == 'exact': out['exact'].append(_finding_line(f, True))
+        else: out['same_game'].append('%s (%s)' % (_finding_line(f, False), {'possible': 'only a partial hash matches', 'other_revision': 'recorded for a different revision'}.get(f.get('fit'), 'matched by name only')))
     return out
 
 
@@ -142,8 +128,10 @@ def grounding(game):
     lines = ['Game: %s' % title, 'System: %s' % (plat or 'unknown'), 'File: %s' % (fname or 'unknown')]
     if game.get('size'): lines.append('File size: %s bytes' % game['size'])
     lines.append('Identity: %s' % ('verified against a catalogue (exact file match)' if game.get('verified') else 'not verified against a catalogue; treat the title as a label only'))
-    notes = _catalogue_notes(system, title, fname)
-    if notes['exact']: lines.append('Findings recorded for this exact file:\n- ' + '\n- '.join(notes['exact']))
+    notes = _notes(game.get('findings'))
+    if game.get('museum') in ('missing', 'unreadable'):
+        lines.append('Findings: the Museum list could not be read on this computer (%s), so what is known about this game could not be looked up. Do not say that nothing is known.' % game['museum'])
+    if notes['exact']: lines.append('Findings recorded for this exact file (from the Museum list):\n- ' + '\n- '.join(notes['exact']))
     else: lines.append('Findings recorded for this exact file: none.')
     if notes['same_game']: lines.append('Findings recorded for the same game name but NOT shown to apply to this file (unverified here):\n- ' + '\n- '.join(notes['same_game']))
     emu = None
