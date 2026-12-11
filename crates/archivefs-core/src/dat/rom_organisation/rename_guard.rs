@@ -67,7 +67,7 @@ impl<'a> LiveResolutions<'a> {
                     .unwrap_or_default();
                 resolve_platform_identity(generation, evidence)
             }
-            None => PlatformIdentityResolution::Unknown { generation },
+            None => super::transaction::playlist_disc_resolution(self.database, source, generation),
         }
     }
 }

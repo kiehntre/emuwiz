@@ -573,11 +573,7 @@ fn preview_game_rename_with(
     )?;
     let candidate = OrganisationCandidate {
         source_path: source.to_path_buf(),
-        resolution: if registered {
-            live_resolution_for(database, source, generation)
-        } else {
-            playlist_disc_resolution(database, source, generation)
-        },
+        resolution: live_resolution_for(database, source, generation),
         canonical_name: Some(new_file_name.clone()),
         content_classification: None,
         original_metadata: Default::default(),
@@ -1811,32 +1807,6 @@ fn playlist_has_library_disc(database: &crate::Database, playlist: &Path) -> boo
                 .flatten()
                 .is_some()
         })
-}
-
-/// The platform of an unregistered playlist is the one of the first library
-/// disc it names (a scan registers only the discs).
-fn playlist_disc_resolution(
-    database: &crate::Database,
-    playlist: &Path,
-    generation: u64,
-) -> crate::platform::identity::PlatformIdentityResolution {
-    use super::disc_sets::{SheetKind, is_plain_reference, read_references};
-    if let Some(folder) = playlist.parent() {
-        for reference in read_references(playlist, SheetKind::Playlist).unwrap_or_default() {
-            if is_plain_reference(&reference) {
-                let disc = folder.join(&reference);
-                if database
-                    .find_archive_id_by_absolute_path(&disc)
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return live_resolution_for(database, &disc, generation);
-                }
-            }
-        }
-    }
-    live_resolution_for(database, playlist, generation)
 }
 
 fn file_name_of(path: &Path) -> String {
