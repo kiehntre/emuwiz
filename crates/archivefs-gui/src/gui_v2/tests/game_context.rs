@@ -49,3 +49,21 @@ fn a_game_that_left_the_library_is_forgotten() {
     assert!(!strings.iter().any(|s| s == "Working on:"));
     assert_eq!(app.active_game, None);
 }
+
+#[test]
+fn the_all_saves_page_offers_to_narrow_to_the_game_being_worked_on() {
+    let context = egui::Context::default();
+    let mut app = app_with_games(&context);
+    app.go(Route::BrowsePlayGame(3));
+    app.go(Route::Section(Section::SavesStates));
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(strings.iter().any(|s| s == "Working on:"), "{strings:?}");
+    assert!(strings.iter().any(|s| s == "Show only this game's saves"));
+    // The per-game page is already about that game: no second strip.
+    app.go(Route::Task {
+        section: Section::SavesStates,
+        game: 3,
+    });
+    let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
+    assert!(!strings.iter().any(|s| s == "Show only this game's saves"));
+}

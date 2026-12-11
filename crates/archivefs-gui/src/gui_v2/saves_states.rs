@@ -241,6 +241,9 @@ pub(super) const RESTORE_FROM_GAME: &str = "To restore this save, open its game'
 /// The page scrolls as one, so a save's restore points and actions sit
 /// beside it in the page's full height (owner 2026-12-06: no cramped list).
 pub(super) fn show(app: &mut App, ui: &mut egui::Ui, game_id: Option<i64>) {
+    if game_id.is_none() {
+        app.save_centre_game_strip(ui);
+    }
     egui::ScrollArea::vertical()
         .id_salt(("v2_saves_states_page", game_id))
         .auto_shrink([false, false])
@@ -1588,6 +1591,36 @@ fn portability_label(value: PortabilityClass) -> &'static str {
         PortabilityClass::EmulatorBound => "Tied to this emulator",
         PortabilityClass::NeedsReview => "Needs review",
         PortabilityClass::DoNotTouch => "Do not restore automatically",
+    }
+}
+
+impl App {
+    /// The all-saves page opened while a game is being worked on: one click
+    /// narrows it to that game's saves and states instead of finding it again.
+    fn save_centre_game_strip(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.active_game else { return };
+        let Some(title) = self.library.game(id).map(|game| game.title.clone()) else {
+            self.active_game = None;
+            return;
+        };
+        let mut narrow = false;
+        let mut forget = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Working on:").weak());
+            ui.label(egui::RichText::new(title).strong());
+            narrow = ui.button("Show only this game's saves").clicked();
+            forget = ui.button("Not this game").clicked();
+        });
+        ui.add_space(6.0);
+        if narrow {
+            self.go(Route::Task {
+                section: Section::SavesStates,
+                game: id,
+            });
+        }
+        if forget {
+            self.active_game = None;
+        }
     }
 }
 
