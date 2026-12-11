@@ -165,11 +165,7 @@ impl Controller {
                 }
             }
         }
-        if state.pending.is_none()
-            && state
-                .checked
-                .is_none_or(|t| t.elapsed() >= SETTINGS_LOOK)
-        {
+        if state.pending.is_none() && state.checked.is_none_or(|t| t.elapsed() >= SETTINGS_LOOK) {
             let (tx, rx) = mpsc::channel();
             state.pending = Some((selection.clone(), rx));
             let repaint = state.repaint.clone();
