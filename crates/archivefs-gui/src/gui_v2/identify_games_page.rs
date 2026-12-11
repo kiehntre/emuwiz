@@ -34,6 +34,7 @@ impl Card {
 enum Pressed {
     Identify(String),
     Review(String),
+    SetUpArcade(String),
 }
 
 impl App {
@@ -135,10 +136,16 @@ impl App {
                     );
                 }
                 if card.platform.eq_ignore_ascii_case("Arcade") && !arcade_ready {
-                    page_kit::status_chip(ui, "Needs a MAME catalogue", Chip::Attention)
+                    page_kit::status_chip(ui, "Needs a MAME catalogue", Chip::Attention);
+                    if page_kit::secondary_button(ui, "Set up arcade verification")
                         .on_hover_text(
-                            "Add and validate a MAME catalogue in DAT Catalogues first.",
-                        );
+                            "Checks your MAME catalogue, gives it the Arcade system and saves \
+                             it. Your game files are never changed.",
+                        )
+                        .clicked()
+                    {
+                        pressed = Some(Pressed::SetUpArcade(card.platform.clone()));
+                    }
                 } else if card.summary.no_data > 0 {
                     page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
                 }
@@ -172,6 +179,16 @@ impl App {
             // that need a decision.
             Some(Pressed::Identify(platform) | Pressed::Review(platform)) => {
                 self.check_platform(platform);
+            }
+            Some(Pressed::SetUpArcade(platform)) => {
+                // The same guided page the readiness card opens, with the
+                // workflows started if this is the first time they are needed.
+                let context = ui.ctx().clone();
+                let workflows = self.native_workflows.get_or_insert_with(|| {
+                    Box::new(super::native_workflows::NativeWorkflows::new(context))
+                });
+                workflows.app.sources_ui.arcade_setup_requested = true;
+                self.go(super::Route::PlatformCheck(platform));
             }
             None => {}
         }
