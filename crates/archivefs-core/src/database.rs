@@ -619,6 +619,9 @@ fn persisted_set_result_from_row(
 pub struct Database {
     connection: Connection,
     path: PathBuf,
+    /// Paths read once for a long read-only run (see
+    /// [`Database::with_path_lookup`]); `None` outside such a run.
+    path_lookup: std::sync::Mutex<Option<std::sync::Arc<ArchivePathLookup>>>,
 }
 
 /// The persisted, catalogue-wide topology projection. It is deliberately a
@@ -1582,6 +1585,7 @@ impl Database {
             return Ok(Self {
                 connection,
                 path: path.to_path_buf(),
+                path_lookup: Default::default(),
             });
         }
         if current_version != expected_version {
@@ -1594,6 +1598,7 @@ impl Database {
         Ok(Self {
             connection,
             path: path.to_path_buf(),
+            path_lookup: Default::default(),
         })
     }
 
@@ -2101,6 +2106,7 @@ fn open_existing_current(path: &Path, migrations: &[Migration]) -> Result<Databa
     Ok(Database {
         connection,
         path: path.to_path_buf(),
+        path_lookup: Default::default(),
     })
 }
 
@@ -2165,6 +2171,7 @@ fn open_or_create_with_migrations(path: &Path, migrations: &[Migration]) -> Resu
     Ok(Database {
         connection,
         path: path.to_path_buf(),
+        path_lookup: Default::default(),
     })
 }
 
@@ -6957,6 +6964,14 @@ impl Database {
     }
 
     pub fn find_archive_id_by_absolute_path(&self, path: &Path) -> Result<Option<i64>> {
+        let cached = self
+            .path_lookup
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(std::sync::Arc::clone));
+        if let Some(lookup) = cached {
+            return lookup.find(path);
+        }
         let path_bytes = path.as_os_str().as_bytes();
         let mut stmt = self
             .connection
@@ -7000,6 +7015,36 @@ impl Database {
             }
         }
         Ok(names)
+    }
+
+    /// Runs `work` with every path lookup answered from ONE pass over the
+    /// archive table instead of one table scan per lookup (`absolute_path_cached`
+    /// has no index, so a lookup per game of a 96,000-game library read about
+    /// 1,500 pages each). For a READ-ONLY phase only: the answers are those at
+    /// the start of the run, so nothing that renames or re-registers a file
+    /// may run inside it. The cache is dropped when `work` returns.
+    pub fn with_path_lookup<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+        let lookup = std::sync::Arc::new(self.archive_path_lookup()?);
+        let mut slot = self
+            .path_lookup
+            .lock()
+            .map_err(|_| ArchiveFsError::Database("path lookup is unavailable".into()))?;
+        if slot.is_some() {
+            drop(slot);
+            return Ok(work());
+        }
+        *slot = Some(lookup);
+        drop(slot);
+        struct Clear<'a>(&'a Database);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut slot) = self.0.path_lookup.lock() {
+                    *slot = None;
+                }
+            }
+        }
+        let _clear = Clear(self);
+        Ok(work())
     }
 
     /// Every archive's path, read in one pass, for a caller that looks up

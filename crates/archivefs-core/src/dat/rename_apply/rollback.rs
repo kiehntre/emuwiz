@@ -2247,7 +2247,18 @@ fn rollback_mutation(
                                  path and the rollback was not recorded - review before any \
                                  further action"
                             )
-                    })
+                    })?;
+                    // The game's old folder was put back above, so the renamed
+                    // folder this rename created is now empty: remove it, but
+                    // only when it is empty (`remove_dir` refuses otherwise,
+                    // and anything else in it is never touched).
+                    if recreated.is_some()
+                        && let Some(new_dir) = entry.destination_path.parent()
+                        && Some(new_dir) != entry.source_path.parent()
+                    {
+                        let _ = std::fs::remove_dir(new_dir);
+                    }
+                    Ok(())
                 }
                 // The file has already moved back: never a clean refusal, so the
                 // pass stops and reconciliation decides from the filesystem.

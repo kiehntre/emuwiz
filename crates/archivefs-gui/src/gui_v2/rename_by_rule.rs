@@ -22,6 +22,76 @@ use crate::ui::page_kit::{self, Chip};
 /// Cancel work between them, and one Undo puts every batch back.
 pub const APPLY_CHUNK: usize = 250;
 
+/// The result of a game whose batch the person stopped before it began.
+const NOT_STARTED: &str = "Stopped before this batch; left as it was.";
+
+/// What the person is told when an Apply ends: files, games, saves and sheet
+/// texts counted truthfully; a deliberate stop reads as a stop (never as a
+/// failure); real failures are summarised, not listed in full.
+fn apply_message(
+    done: &archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
+    not_started_games: usize,
+    not_started_files: usize,
+    failed: &[String],
+) -> String {
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut text = format!(
+        "Renamed {} ({}",
+        plural(done.games, "game", "games"),
+        plural(done.files(), "file", "files")
+    );
+    if done.saves > 0 {
+        text.push_str(&format!(
+            ", {} among them",
+            plural(done.saves, "save", "saves")
+        ));
+    }
+    if done.sheets > 0 {
+        text.push_str(&format!(
+            "; {} rewritten to match",
+            plural(
+                done.sheets,
+                "playlist or cue text",
+                "playlist and cue texts"
+            )
+        ));
+    }
+    text.push_str(").");
+    if not_started_games > 0 {
+        text = format!(
+            "Stopped after {}; {} ({}) {} not started and {} unchanged.",
+            plural(done.files(), "file", "files"),
+            plural(not_started_games, "game", "games"),
+            plural(not_started_files, "file", "files"),
+            if not_started_games == 1 {
+                "was"
+            } else {
+                "were"
+            },
+            if not_started_games == 1 { "is" } else { "are" },
+        );
+    }
+    if !failed.is_empty() {
+        let shown: Vec<&str> = failed.iter().take(3).map(String::as_str).collect();
+        text.push_str(&format!(
+            " {} could not be renamed and {} left as {} was: {}{}",
+            plural(failed.len(), "game", "games"),
+            if failed.len() == 1 { "was" } else { "were" },
+            if failed.len() == 1 { "it" } else { "they" },
+            shown.join(" "),
+            if failed.len() > shown.len() {
+                format!(" (and {} more)", failed.len() - shown.len())
+            } else {
+                String::new()
+            }
+        ));
+    } else if done.games > 0 {
+        text.push_str(" One Undo in History puts them all back.");
+    }
+    text
+}
+
 /// What the preview worker sends the page.
 pub(super) enum PreviewMsg {
     Rows(Vec<RuleRow>),
@@ -102,6 +172,11 @@ pub(super) struct RuleState {
     /// Games per Apply batch; 0 means [`APPLY_CHUNK`] (a test sets it small).
     pub apply_chunk: usize,
     apply_total: usize,
+    /// What each game of the running Apply renames, for the result message.
+    apply_counts: std::collections::HashMap<
+        std::path::PathBuf,
+        archivefs_core::dat::rom_organisation::game_rename::RenameCounts,
+    >,
     /// The games of the preview on show, to rebuild it when it has expired.
     last_games: Vec<RuleGame>,
     /// Set while an expired preview is rebuilt for Apply: what it looked like.
@@ -264,6 +339,25 @@ impl RuleState {
         let control = std::sync::Arc::new(PreviewControl::default());
         self.apply_control = Some(control.clone());
         self.apply_total = rows.iter().filter(|row| row.preview.is_ok()).count();
+        self.apply_counts = rows
+            .iter()
+            .filter_map(|row| row.preview.as_ref().ok())
+            .map(|preview| {
+                (
+                    preview.source.clone(),
+                    archivefs_core::dat::rom_organisation::game_rename::RenameCounts {
+                        games: 1,
+                        disc_files: preview.disc_set.as_ref().map_or(0, |set| set.members.len()),
+                        saves: preview.saves.len(),
+                        sheets: preview
+                            .disc_set
+                            .as_ref()
+                            .map_or(0, |set| set.rewrites.len()),
+                        folders: usize::from(preview.folder.is_some()),
+                    },
+                )
+            })
+            .collect();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             use archivefs_core::dat::rom_organisation::game_rename::{
@@ -283,15 +377,18 @@ impl RuleState {
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_nanos())
                     );
+                    control
+                        .steps
+                        .store(steps, std::sync::atomic::Ordering::Relaxed);
                     for (step, batch) in previews.chunks(chunk).enumerate() {
+                        control
+                            .step
+                            .store(step + 1, std::sync::atomic::Ordering::Relaxed);
                         // Cancel is honoured only between whole batches,
                         // never inside a transaction.
                         if control.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                             for preview in batch {
-                                done.push((
-                                    preview.source.clone(),
-                                    Err("Cancelled before this batch; left as it was.".to_string()),
-                                ));
+                                done.push((preview.source.clone(), Err(NOT_STARTED.to_string())));
                             }
                             continue;
                         }
@@ -437,30 +534,34 @@ impl RuleState {
         }
         self.last_transaction = ids;
         self.last_paths = renamed.clone();
-        let failed: Vec<String> = done
-            .iter()
-            .filter_map(|(path, result)| {
-                result
-                    .as_ref()
-                    .err()
-                    .map(|why| format!("{}: {why}", path.display()))
-            })
-            .collect();
-        self.message = Some(if failed.is_empty() {
-            format!(
-                "Renamed {} file{}. One Undo in History puts them all back.",
-                renamed.len(),
-                if renamed.len() == 1 { "" } else { "s" }
-            )
-        } else {
-            format!(
-                "Renamed {} file{}; {} could not be renamed and was left as it was. {}",
-                renamed.len(),
-                if renamed.len() == 1 { "" } else { "s" },
-                failed.len(),
-                failed.join(" ")
-            )
-        });
+        let mut done_counts =
+            archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
+        let mut not_started_files = 0usize;
+        let mut not_started_games = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for (path, result) in &done {
+            let counts = self.apply_counts.get(path).copied().unwrap_or_default();
+            match result {
+                Ok(_) => {
+                    done_counts.games += counts.games.max(1);
+                    done_counts.disc_files += counts.disc_files;
+                    done_counts.saves += counts.saves;
+                    done_counts.sheets += counts.sheets;
+                    done_counts.folders += counts.folders;
+                }
+                Err(why) if why == NOT_STARTED => {
+                    not_started_games += 1;
+                    not_started_files += counts.files().max(1);
+                }
+                Err(why) => failed.push(format!("{}: {why}", path.display())),
+            }
+        }
+        self.message = Some(apply_message(
+            &done_counts,
+            not_started_games,
+            not_started_files,
+            &failed,
+        ));
         Some(renamed)
     }
 
@@ -480,6 +581,16 @@ impl RuleState {
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// (batch being worked on, batches in all) while an Apply runs.
+    pub fn apply_step(&self) -> Option<(usize, usize)> {
+        self.apply_control.as_ref().map(|control| {
+            (
+                control.step.load(std::sync::atomic::Ordering::Relaxed),
+                control.steps.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
     }
 
     /// (games applied, games in all) while an Apply runs.
@@ -759,7 +870,13 @@ pub(super) fn show_rule_card(
         }
         if let Some((done, total)) = state.apply_progress() {
             ui.label(
-                egui::RichText::new(format!("Applied {done} of {total}")).size(page_kit::BODY),
+                egui::RichText::new(match state.apply_step() {
+                    Some((step, steps)) if steps > 1 && step > 0 => {
+                        format!("Applied {done} of {total}; working on batch {step} of {steps}")
+                    }
+                    _ => format!("Applied {done} of {total}; working"),
+                })
+                .size(page_kit::BODY),
             );
             if page_kit::secondary_button(ui, "Cancel before the next batch").clicked() {
                 state.cancel_apply();
@@ -989,7 +1106,7 @@ mod tests {
                 .message
                 .as_deref()
                 .unwrap()
-                .starts_with("Renamed 1 file.")
+                .starts_with("Renamed 1 game (1 file).")
         );
     }
 
@@ -1640,5 +1757,45 @@ mod tests {
         state.start_undo();
         wait(&mut state);
         assert!(games.iter().all(|g| g.path.exists()), "both systems back");
+    }
+
+    /// The REAL page apply (batches of 1) leaves one History row for the
+    /// bulk rename, and one History Undo on a freshly loaded History (as
+    /// after a restart) puts every batch back.
+    #[test]
+    fn a_three_batch_bulk_rename_is_one_history_row_and_one_undo_after_restart() {
+        let (f, games) = fixture(&[("", "a_X.nes"), ("", "b_X.nes"), ("", "c_X.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "_X".into();
+        state.apply_chunk = 1;
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert_eq!(history_files(&f), 3, "one journal per batch");
+        // Restart: History is read from disk only.
+        let mut history = crate::repair_history_page::RepairHistoryPageState::load_with_journal_dir(
+            f.temp.path().join("journal"),
+        );
+        let ids = crate::repair_history_page::state_visible_transaction_ids(&history);
+        assert_eq!(ids.len(), 1, "one row for the whole bulk rename: {ids:?}");
+        history.open_undo_confirmation(&ids[0]);
+        assert!(
+            history.undo_confirm.is_some(),
+            "first click opens the confirmation"
+        );
+        history.confirm_undo();
+        let started = std::time::Instant::now();
+        while history.is_undo_running() && started.elapsed().as_secs() < 60 {
+            history.poll_undo();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        history.poll_undo();
+        assert!(history.undo_error.is_none(), "{:?}", history.undo_error);
+        assert!(
+            games.iter().all(|g| g.path.exists()),
+            "one Undo restored every batch"
+        );
     }
 }

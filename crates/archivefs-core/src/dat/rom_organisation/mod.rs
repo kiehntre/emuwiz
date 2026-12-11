@@ -41,6 +41,7 @@ pub mod plan;
 pub mod playlist_follow;
 pub mod protected_catalogue;
 pub mod rename_guard;
+pub(crate) mod run_cache;
 mod split_disc_lock;
 pub mod tombstones;
 pub mod transaction;

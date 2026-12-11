@@ -422,19 +422,28 @@ pub(super) fn renamed_games_text(transaction: &RenameTransaction) -> Option<Stri
     }) {
         return None;
     }
-    let saves = transaction.entries.len() - games.len();
+    let counts = archivefs_core::dat::rom_organisation::game_rename::rename_counts(transaction);
+    let saves = counts.saves;
+    let disc_files = counts.disc_files;
+    let game_count = counts.games;
     let approver = games
         .iter()
         .find_map(|entry| entry.unknown.get(APPROVAL_SURFACE_KEY))
         .and_then(|value| value.as_str());
-    if with_folder == 0 && saves == 0 && approver.is_none() {
+    if with_folder == 0 && saves == 0 && disc_files == 0 && approver.is_none() {
         return Some(format!("Renamed {}", plural(games.len(), "file", "files")));
     }
-    let mut text = format!("Renamed {}", plural(games.len(), "game", "games"));
+    let mut text = format!("Renamed {}", plural(game_count, "game", "games"));
     if with_folder > 0 {
         text.push_str(&format!(
             " with {}",
             plural(with_folder, "folder", "folders")
+        ));
+    }
+    if disc_files > 0 {
+        text.push_str(&format!(
+            " with {} of its disc set",
+            plural(disc_files, "other file", "other files")
         ));
     }
     if saves > 0 {

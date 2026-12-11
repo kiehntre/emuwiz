@@ -66,17 +66,23 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     path.parent().ok_or("the sheet has no folder")?;
     let temporary = temporary_for(path);
+    // Only a temporary THIS call created is ever removed: when create_new
+    // fails, the file in the way belongs to someone else.
+    let mut created = false;
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
+        created = true;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temporary, path)
     })();
     if let Err(error) = result {
-        let _ = std::fs::remove_file(&temporary);
+        if created {
+            let _ = std::fs::remove_file(&temporary);
+        }
         return Err(format!("could not rewrite {}: {error}", path.display()));
     }
     Ok(())
@@ -226,5 +232,18 @@ mod tests {
         assert!(restore_original(&path, &recorded).is_err());
         assert!(write_rewritten(&path, &recorded, rewritten).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"someone's edit\n");
+    }
+
+    #[test]
+    fn a_temporary_that_someone_else_made_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.m3u");
+        std::fs::write(&path, b"Old.cue\n").unwrap();
+        // Someone else's file sits where this call's temporary would go.
+        let theirs = temporary_for(&path);
+        std::fs::write(&theirs, b"not ours").unwrap();
+        assert!(write_atomically(&path, b"New.cue\n").is_err());
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"not ours");
+        assert_eq!(std::fs::read(&path).unwrap(), b"Old.cue\n");
     }
 }

@@ -546,10 +546,15 @@ fn preview_game_rename_with(
     if current == new_file_name {
         return Err("That is already the game's file name.".into());
     }
-    database
+    let registered = database
         .find_archive_id_by_absolute_path(source)
         .map_err(|error| format!("could not read the library: {error}"))?
-        .ok_or("This file is not in the library any more. Rescan, then try again.")?;
+        .is_some();
+    // A playlist is not a library game itself (a scan registers its discs):
+    // it leads its set when one of the discs it names is in the library.
+    if !registered && !(extra == Extra::DiscSet && playlist_has_library_disc(database, source)) {
+        return Err("This file is not in the library any more. Rescan, then try again.".into());
+    }
     let source_root = owning_source_root(database, source)?;
     refuse_arcade_set(database, source, &source_root, generation)?;
     if let Some(referrer) = referencing_sidecar(source, &source_root)? {
@@ -613,6 +618,7 @@ fn preview_game_rename_with(
     let disc_set = if extra == Extra::DiscSet {
         let set = super::disc_set_rename::plan_disc_set(source, &new_file_name)?;
         plan.entries[0].disc_set = Some(source.to_path_buf());
+        let owners = save_owner_members(source, &set.members);
         for (old, new) in &set.members {
             let mut member = plan.entries[0].clone();
             member.source_path = old.clone();
@@ -624,8 +630,10 @@ fn preview_game_rename_with(
             );
             plan.entries.push(member);
             approved.insert(old.to_string_lossy().into_owned());
-            // A disc sheet or image's own saves follow it (by its name).
-            if super::disc_sets::sheet_kind(old).is_some() {
+            // A disc sheet or image's own saves follow it (by its name):
+            // every sheet and every image such as a .chd; a track shares its
+            // sheet's name and rides with the sheet.
+            if owners.contains(&old) {
                 let found = find_retroarch_saves(old, save_locations)?;
                 let new_name = file_name_of(new);
                 saves.extend(plan_save_renames(
@@ -804,10 +812,8 @@ fn recheck_preview(
     // (the game was played) or a folder that changed refuses.
     let mut owners: Vec<&Path> = vec![preview.source.as_path()];
     if let Some(set) = &preview.disc_set {
-        for (old, _) in &set.members {
-            if super::disc_sets::sheet_kind(old).is_some() {
-                owners.push(old.as_path());
-            }
+        for old in save_owner_members(&preview.source, &set.members) {
+            owners.push(old.as_path());
         }
         // Every sheet is still exactly what the preview read, and no new
         // name has been taken.
@@ -826,6 +832,20 @@ fn recheck_preview(
                 return Err(format!(
                     "{} changed since the preview, so the set was not renamed. Preview again. Nothing was changed.",
                     file_name_of(&rewrite.old_path)
+                ));
+            }
+        }
+        // No playlist or cue added since the preview may name a member of
+        // this set from outside it.
+        for (old, _) in &set.members {
+            if let Some(referrer) = referencing_sidecar(old, &preview.source_root)?
+                && referrer != preview.source
+                && !set.members.iter().any(|(member, _)| *member == referrer)
+            {
+                return Err(format!(
+                    "{} now names {}, which belongs to this set, so the set was not renamed. Preview again. Nothing was changed.",
+                    file_name_of(&referrer),
+                    file_name_of(old)
                 ));
             }
         }
@@ -961,25 +981,35 @@ pub fn apply_game_rename_batch_in_group(
     let mut roots = vec![first.source_root.clone()];
     let mut wanted: std::collections::HashMap<PathBuf, String> = Default::default();
     plan.entries.clear();
-    for preview in previews {
-        if preview.source_root != first.source_root {
-            // Games in several library folders still apply as ONE
-            // transaction with ONE Undo (plain renames in place). A game that
-            // also renames its folder is created beneath one root only.
-            if previews
-                .iter()
-                .any(|other| other.folder.is_some() || other.disc_set.is_some())
-            {
-                return Err("A folder or a multi-disc set renames only together with games of its own library folder. Nothing was changed.".into());
+    // Every pre-flight recheck of this batch reads each shared folder, the
+    // library folders and History once (a fresh read for every batch), not
+    // once per game; the executor still checks each file again as it moves it.
+    let mut rechecks = |previews: &[&GameRenamePreview]| -> Result<(), String> {
+        for preview in previews {
+            if preview.source_root != first.source_root {
+                // Games in several library folders still apply as ONE
+                // transaction with ONE Undo (plain renames in place). A game that
+                // also renames its folder is created beneath one root only.
+                if previews
+                    .iter()
+                    .any(|other| other.folder.is_some() || other.disc_set.is_some())
+                {
+                    return Err("A folder or a multi-disc set renames only together with games of its own library folder. Nothing was changed.".into());
+                }
+                if !roots.contains(&preview.source_root) {
+                    roots.push(preview.source_root.clone());
+                }
             }
-            if !roots.contains(&preview.source_root) {
-                roots.push(preview.source_root.clone());
-            }
+            recheck_preview(preview, database, journal_dir, save_locations)?;
+            plan.entries.extend(preview.plan.entries.iter().cloned());
+            approved.extend(preview.approved.iter().cloned());
+            wanted.insert(preview.source.clone(), preview.new_file_name.clone());
         }
-        recheck_preview(preview, database, journal_dir, save_locations)?;
-        plan.entries.extend(preview.plan.entries.iter().cloned());
-        approved.extend(preview.approved.iter().cloned());
-        wanted.insert(preview.source.clone(), preview.new_file_name.clone());
+        Ok(())
+    };
+    match database.with_path_lookup(|| super::run_cache::scoped(|| rechecks(previews))) {
+        Ok(done) => done?,
+        Err(_) => super::run_cache::scoped(|| rechecks(previews))?,
     }
     let name_for = move |path: &Path| wanted.get(path).cloned();
     // The live re-check plans a rename in place; a game that also moves into
@@ -1172,7 +1202,7 @@ pub fn undo_rename_by_id(
         .map_err(|error| error.to_string())?;
     if done.rollback.result == crate::dat::rename_apply::RollbackResult::FullyRolledBack {
         Ok(if folder_put_back {
-            "Undone: every name, save and sheet is back as it was, and the game's old folder was put back."
+            "Undone: every name, save and sheet is back as it was, the game's old folder was put back and the renamed folder it left empty was removed."
         } else {
             "Undone: every name, save and sheet is back as it was."
         }
@@ -1490,7 +1520,8 @@ pub fn refuse_if_unfinished_rename(
         paths.push(&save.source);
         paths.push(&save.destination);
     }
-    let (journals, problems) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let listed = super::run_cache::journals(journal_dir);
+    let (journals, problems) = (&listed.0, &listed.1);
     if let Some(transaction) = journals.iter().find(|transaction| {
         is_unfinished_rename(transaction)
             && transaction.entries.iter().any(|entry| {
@@ -1521,7 +1552,7 @@ pub(crate) fn find_retroarch_saves(
     source: &Path,
     locations: &RetroArchSaveLocations,
 ) -> Result<Vec<PathBuf>, String> {
-    find_retroarch_saves_with(source, locations, &mut SaveSearchIndex::default())
+    super::run_cache::with_save_index(|index| find_retroarch_saves_with(source, locations, index))
 }
 
 /// [`find_retroarch_saves`] reading folders through `index`, so a bulk check
@@ -1680,6 +1711,102 @@ pub(crate) fn plan_save_renames(
         });
     }
     Ok(renames)
+}
+
+/// What one rename transaction changed, counted in the person's terms.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenameCounts {
+    /// Games (a multi-disc set is one game).
+    pub games: usize,
+    /// The other files of multi-disc sets (discs, tracks), beyond the set's top sheet.
+    pub disc_files: usize,
+    /// RetroArch saves and save states renamed with their games.
+    pub saves: usize,
+    /// Playlist or cue sheet texts rewritten.
+    pub sheets: usize,
+    /// Game folders renamed with their games.
+    pub folders: usize,
+}
+
+impl RenameCounts {
+    /// Files on disk renamed: every game file, disc file and save.
+    pub fn files(&self) -> usize {
+        self.games + self.disc_files + self.saves
+    }
+}
+
+/// Counts what `transaction` renamed.
+pub fn rename_counts(transaction: &RenameTransaction) -> RenameCounts {
+    use crate::database::organisation_paths::disc_set_of;
+    let mut counts = RenameCounts::default();
+    for entry in &transaction.entries {
+        if entry.unknown.contains_key(SAVE_ENTRY_KEY) {
+            counts.saves += 1;
+        } else if disc_set_of(entry)
+            .is_some_and(|lead| Path::new(&lead) != entry.source_path.as_path())
+        {
+            counts.disc_files += 1;
+        } else {
+            counts.games += 1;
+        }
+        if entry
+            .unknown
+            .contains_key(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY)
+        {
+            counts.sheets += 1;
+        }
+        if entry
+            .unknown
+            .contains_key(crate::dat::rename_apply::model::RECREATE_SOURCE_DIR_KEY)
+        {
+            counts.folders += 1;
+        }
+    }
+    counts
+}
+
+/// The members of a disc set whose saves are looked for: every sheet, and
+/// every disc image (a .chd named by a playlist) whose name is not already
+/// carried by a sheet. A track file shares its cue sheet's name, so the sheet
+/// stands for both.
+fn save_owner_members<'a>(source: &Path, members: &'a [(PathBuf, PathBuf)]) -> Vec<&'a PathBuf> {
+    let stem_of = |path: &Path| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    claimed.insert(stem_of(source));
+    for (old, _) in members {
+        if super::disc_sets::sheet_kind(old).is_some() {
+            claimed.insert(stem_of(old));
+        }
+    }
+    members
+        .iter()
+        .map(|(old, _)| old)
+        .filter(|old| super::disc_sets::sheet_kind(old).is_some() || claimed.insert(stem_of(old)))
+        .collect()
+}
+
+/// Whether `playlist` names at least one disc that is a library game.
+fn playlist_has_library_disc(database: &crate::Database, playlist: &Path) -> bool {
+    use super::disc_sets::{SheetKind, is_plain_reference, read_references, sheet_kind};
+    let (Some(SheetKind::Playlist), Some(folder)) = (sheet_kind(playlist), playlist.parent())
+    else {
+        return false;
+    };
+    read_references(playlist, SheetKind::Playlist)
+        .unwrap_or_default()
+        .iter()
+        .filter(|reference| is_plain_reference(reference))
+        .any(|reference| {
+            database
+                .find_archive_id_by_absolute_path(&folder.join(reference))
+                .ok()
+                .flatten()
+                .is_some()
+        })
 }
 
 fn file_name_of(path: &Path) -> String {
@@ -2083,9 +2210,7 @@ pub(crate) fn refuse_arcade_set(
     source_root: &Path,
     generation: u64,
 ) -> Result<(), String> {
-    let folders = database
-        .list_source_folders()
-        .map_err(|error| format!("could not read the library folders: {error}"))?;
+    let folders = super::run_cache::source_folders(database)?;
     let resolution = live_resolution_for(database, source, generation);
     refuse_arcade_set_in(&folders, &resolution, source_root)
 }
@@ -2117,9 +2242,7 @@ pub(crate) fn owning_source_root(
     database: &crate::Database,
     source: &Path,
 ) -> Result<PathBuf, String> {
-    let folders = database
-        .list_source_folders()
-        .map_err(|error| format!("could not read the library folders: {error}"))?;
+    let folders = super::run_cache::source_folders(database)?;
     owning_source_root_in(&folders, source)
 }
 
@@ -2158,10 +2281,10 @@ fn referencing_sidecar(source: &Path, source_root: &Path) -> Result<Option<PathB
 }
 
 fn sidecar_in(folder: &Path, source: &Path, name: &str) -> Result<Option<PathBuf>, String> {
-    Ok(folder_sidecars(folder)?
-        .into_iter()
+    Ok(super::run_cache::sidecars(folder)?
+        .iter()
         .find(|(path, text)| path != source && text.contains(name))
-        .map(|(path, _)| path))
+        .map(|(path, _)| path.clone()))
 }
 
 /// Every `.cue`/`.m3u`/`.m3u8`/`.gdi` directly in `folder`, with its text in
@@ -2170,6 +2293,11 @@ fn sidecar_in(folder: &Path, source: &Path, name: &str) -> Result<Option<PathBuf
 /// name the file. Shared by the one-game Rename and the bulk rename guard,
 /// which reads each folder once.
 pub(crate) fn folder_sidecars(folder: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    super::run_cache::sidecars(folder).map(|found| found.as_ref().clone())
+}
+
+/// [`folder_sidecars`] reading the folder now.
+pub(super) fn read_folder_sidecars(folder: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let entries = std::fs::read_dir(folder)
         .map_err(|error| format!("could not read {}: {error}", folder.display()))?;
     let mut found = Vec::new();

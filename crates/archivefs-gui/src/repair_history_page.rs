@@ -741,7 +741,7 @@ fn hidden_group_step(state: &RepairHistoryPageState, id: &str) -> bool {
     })
 }
 
-fn state_visible_transaction_ids(state: &RepairHistoryPageState) -> Vec<String> {
+pub(crate) fn state_visible_transaction_ids(state: &RepairHistoryPageState) -> Vec<String> {
     visible_transaction_ids(&state.transactions, false, &state.search_query)
         .into_iter()
         .filter(|id| {
@@ -1433,6 +1433,10 @@ fn show_transaction_row(
             }
             if undo_clicked {
                 state.open_undo_confirmation(&transaction.transaction_id);
+                // The confirmation window is drawn at the top of the next
+                // frame; without this the first click showed nothing until
+                // something else (a second click) woke the page.
+                ui.ctx().request_repaint();
             }
         });
 

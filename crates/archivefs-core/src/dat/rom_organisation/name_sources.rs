@@ -314,6 +314,11 @@ pub fn recheck_rule_candidate(
 #[derive(Default)]
 pub struct PreviewControl {
     pub done: std::sync::atomic::AtomicUsize,
+    /// While an Apply runs: the batch being worked on (1-based) and how many
+    /// batches there are, so the page can say what it is doing before the
+    /// first batch finishes.
+    pub step: std::sync::atomic::AtomicUsize,
+    pub steps: std::sync::atomic::AtomicUsize,
     pub cancel: std::sync::atomic::AtomicBool,
 }
 
@@ -408,6 +413,108 @@ pub const PREVIEW_CHUNK: usize = 200;
 /// whatever the number of games (no cap). Stops between games on cancel.
 #[allow(clippy::too_many_arguments)]
 pub fn preview_by_rule_streaming(
+    database: &crate::Database,
+    games: &[RuleGame],
+    source: &NameSource,
+    overrides: &HashMap<std::path::PathBuf, NameSource>,
+    catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    generation: u64,
+    save_locations: &super::game_rename::RetroArchSaveLocations,
+    with_folder: bool,
+    control: Option<&PreviewControl>,
+    sink: &mut dyn FnMut(Vec<RuleRow>),
+) {
+    // A preview changes nothing, so every game's path lookup is answered from
+    // one pass over the library instead of one table scan per game.
+    let run = |sink: &mut dyn FnMut(Vec<RuleRow>)| {
+        // A playlist-led disc set whose every disc is selected is one game,
+        // named by its playlist.
+        let led = super::run_cache::scoped(|| lead_disc_sets(games));
+        preview_by_rule_streaming_inner(
+            database,
+            &led,
+            source,
+            overrides,
+            catalogues,
+            generation,
+            save_locations,
+            with_folder,
+            control,
+            sink,
+        )
+    };
+    if database
+        .with_path_lookup(|| super::run_cache::scoped(|| run(&mut *sink)))
+        .is_err()
+    {
+        run(sink);
+    }
+}
+
+/// Selected discs that a playlist (.m3u) names, when the selection holds EVERY
+/// disc the playlist names, become one game: the playlist, which renames the
+/// whole set (its discs, their tracks and the sheets' text) together. A disc
+/// whose playlist has a disc that is not selected stays as it is and is
+/// refused in words, as renaming it alone would stop the set launching.
+fn lead_disc_sets(games: &[RuleGame]) -> Vec<RuleGame> {
+    use super::disc_sets::{SheetKind, is_plain_reference, read_references, sheet_kind};
+    let selected: std::collections::HashSet<&Path> =
+        games.iter().map(|game| game.path.as_path()).collect();
+    let mut taken: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> =
+        Default::default();
+    let mut emitted: std::collections::HashSet<std::path::PathBuf> = Default::default();
+    let mut out = Vec::with_capacity(games.len());
+    for game in games {
+        let (Some(folder), Some(name)) = (game.path.parent(), game.path.file_name()) else {
+            out.push(game.clone());
+            continue;
+        };
+        if sheet_kind(&game.path) == Some(SheetKind::Playlist) {
+            out.push(game.clone());
+            continue;
+        }
+        let name = name.to_string_lossy().to_lowercase();
+        let Ok(sidecars) = super::run_cache::sidecars(folder) else {
+            out.push(game.clone());
+            continue;
+        };
+        let playlists: Vec<&std::path::PathBuf> = sidecars
+            .iter()
+            .filter(|(path, text)| {
+                sheet_kind(path) == Some(SheetKind::Playlist) && text.contains(&name)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        let [playlist] = playlists.as_slice() else {
+            out.push(game.clone());
+            continue;
+        };
+        let covered = taken.entry((*playlist).clone()).or_insert_with(|| {
+            let references = read_references(playlist, SheetKind::Playlist).ok()?;
+            let mut all = !references.is_empty();
+            for reference in &references {
+                all &= is_plain_reference(reference)
+                    && selected.contains(folder.join(reference).as_path());
+            }
+            all.then(|| (*playlist).clone())
+        });
+        match covered {
+            Some(top) => {
+                if emitted.insert(top.clone()) {
+                    out.push(RuleGame {
+                        path: top.clone(),
+                        title: game.title.clone(),
+                        platform: game.platform.clone(),
+                    });
+                }
+            }
+            None => out.push(game.clone()),
+        }
+    }
+    out
+}
+
+fn preview_by_rule_streaming_inner(
     database: &crate::Database,
     games: &[RuleGame],
     source: &NameSource,
@@ -857,5 +964,189 @@ mod tests {
         };
         let why = recheck_rule_candidate(&sheet, &bare, None).unwrap_err();
         assert!(why.contains("sheet alone"), "{why}");
+    }
+
+    /// Benchmark on a COPY of a big library (ignored; set EMUWIZ_BENCH_DB to
+    /// the copy, EMUWIZ_BENCH_FOLDER to a source folder id, EMUWIZ_BENCH_LIMIT
+    /// to a game count). Prints games per second per 500-game slice.
+    #[test]
+    fn bench_preview_by_rule_on_a_copied_library() {
+        let Ok(db_path) = std::env::var("EMUWIZ_BENCH_DB") else {
+            return;
+        };
+        let folders: Vec<i64> = std::env::var("EMUWIZ_BENCH_FOLDER")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        let limit: usize = std::env::var("EMUWIZ_BENCH_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(usize::MAX);
+        let connection = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut statement = connection
+            .prepare(
+                "SELECT absolute_path_cached, display_name FROM archives \
+                 WHERE source_folder_id IN (SELECT value FROM json_each(?1)) \
+                 AND last_verified_missing_at IS NULL ORDER BY id",
+            )
+            .unwrap();
+        let games: Vec<RuleGame> = statement
+            .query_map([format!("{folders:?}")], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                let title: String = row.get(1)?;
+                Ok(RuleGame {
+                    path: std::path::PathBuf::from(
+                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path),
+                    ),
+                    title,
+                    platform: "bench".into(),
+                })
+            })
+            .unwrap()
+            .flatten()
+            .take(limit)
+            .collect();
+        let db = crate::Database::open_read_only(std::path::Path::new(&db_path)).unwrap();
+        let started = std::time::Instant::now();
+        let mut done = 0usize;
+        let mut slice_start = std::time::Instant::now();
+        preview_by_rule_streaming(
+            &db,
+            &games,
+            &NameSource::FindReplace {
+                find: "(".into(),
+                replace: "[".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            None,
+            &mut |chunk| {
+                done += chunk.len();
+                if done % 500 < PREVIEW_CHUNK {
+                    eprintln!(
+                        "BENCH {done} games, last slice {:.1} games/s",
+                        500.0 / slice_start.elapsed().as_secs_f64()
+                    );
+                    slice_start = std::time::Instant::now();
+                }
+            },
+        );
+        eprintln!(
+            "BENCH total {} games in {:.1}s = {:.1} games/s",
+            games.len(),
+            started.elapsed().as_secs_f64(),
+            games.len() as f64 / started.elapsed().as_secs_f64()
+        );
+    }
+
+    /// Benchmark of Apply and Undo on a COPY (ignored; EMUWIZ_BENCH_DB is a
+    /// copy whose paths point at a copied library, EMUWIZ_BENCH_JOURNAL an
+    /// empty scratch journal folder). One batch of EMUWIZ_BENCH_LIMIT games.
+    #[test]
+    fn bench_apply_and_undo_on_a_copied_library() {
+        use super::super::game_rename::{ApprovalSurface, approve_preview, undo_rename_by_id};
+        let (Ok(db_path), Ok(journal)) = (
+            std::env::var("EMUWIZ_BENCH_APPLY_DB"),
+            std::env::var("EMUWIZ_BENCH_JOURNAL"),
+        ) else {
+            return;
+        };
+        let limit: usize = std::env::var("EMUWIZ_BENCH_APPLY_LIMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(250);
+        let folder: i64 = std::env::var("EMUWIZ_BENCH_APPLY_FOLDER")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let connection = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let games: Vec<RuleGame> = connection
+            .prepare(
+                "SELECT absolute_path_cached, display_name FROM archives \
+                 WHERE source_folder_id=?1 AND absolute_path_cached LIKE '%(%' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([folder], |row| {
+                let path: Vec<u8> = row.get(0)?;
+                Ok(RuleGame {
+                    path: std::path::PathBuf::from(
+                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&path),
+                    ),
+                    title: row.get(1)?,
+                    platform: "bench".into(),
+                })
+            })
+            .unwrap()
+            .flatten()
+            .take(limit)
+            .collect();
+        drop(connection);
+        let db = crate::Database::open_or_create(std::path::Path::new(&db_path)).unwrap();
+        let mut rows = Vec::new();
+        let t = std::time::Instant::now();
+        preview_by_rule_streaming(
+            &db,
+            &games,
+            &NameSource::FindReplace {
+                find: "(".into(),
+                replace: "[".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &Default::default(),
+            false,
+            None,
+            &mut |chunk| rows.extend(chunk),
+        );
+        eprintln!(
+            "BENCH preview {} games {:.2}s",
+            rows.len(),
+            t.elapsed().as_secs_f64()
+        );
+        let previews = rule_previews(&rows, false);
+        let refs: Vec<&_> = previews.iter().collect();
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        let id = apply_by_rule(
+            &previews,
+            &approval,
+            &db,
+            std::path::Path::new(&journal),
+            &cancel,
+            &Default::default(),
+        )
+        .unwrap();
+        let apply = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH apply {} files {:.2}s = {:.1} files/s",
+            previews.len(),
+            apply,
+            previews.len() as f64 / apply
+        );
+        let t = std::time::Instant::now();
+        let said = undo_rename_by_id(std::path::Path::new(&journal), &id, &cancel).unwrap();
+        let undo = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BENCH undo {} files {:.2}s = {:.1} files/s ({said})",
+            previews.len(),
+            undo,
+            previews.len() as f64 / undo
+        );
     }
 }
