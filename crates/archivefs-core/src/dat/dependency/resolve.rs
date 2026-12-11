@@ -517,10 +517,33 @@ impl<'a> Resolver<'a> {
             Ok(RomOwner::Borrowed { owner, declaration }) => (owner, declaration),
             Err(outcome) => return outcome,
         };
-        match self.graph.rom_declared_as(provider, &declaration.name) {
+        let outcome = match self.graph.rom_declared_as(provider, &declaration.name) {
             MemberRef::Unique((key, _)) => self.member_outcome(self.graph.game(provider), key),
             MemberRef::Duplicate => DependencyOutcome::Ambiguous,
             MemberRef::Absent => DependencyOutcome::Contradictory,
+        };
+        if outcome == DependencyOutcome::Missing && self.borrower_holds_it(index, rom) {
+            return DependencyOutcome::Satisfied;
+        }
+        outcome
+    }
+
+    /// True when the borrowing set's OWN row for a merged ROM was verified in
+    /// this run: the archive carries the shared chip itself, as a non-merged
+    /// MAME set does (a real `pacman.zip` holds the chips its parent
+    /// `puckman` also lists). The row was matched by checksum, and a `merge=`
+    /// whose checksum disagrees with its target is refused elsewhere as
+    /// contradictory, so the content the parent would have supplied is here.
+    /// Without this a complete non-merged clone could never be Complete when
+    /// its parent set is not in the collection.
+    fn borrower_holds_it(&self, index: usize, rom: &DatRomEntry) -> bool {
+        let flags = self.evidence.flags(self.graph.game(index).name.trim());
+        if flags.duplicate_evidence || flags.ambiguous || flags.used_legacy_evidence {
+            return false;
+        }
+        match self.graph.rom_declared_as(index, &rom.name) {
+            MemberRef::Unique((key, _)) => self.evidence.verified_members.contains(&key),
+            _ => false,
         }
     }
 

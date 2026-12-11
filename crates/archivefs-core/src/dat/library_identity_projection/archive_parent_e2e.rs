@@ -1851,8 +1851,8 @@ fn puckman_and_pacman_clone() -> Vec<Dat<'static>> {
             None,
             vec![
                 ("puckman.5e", PUCK_5E, None),
-                ("82s123.7f", PROM_7F, None),
-                ("82s126.4a", PROM_4A, None),
+                ("pm1-1.7f", PROM_7F, None),
+                ("pm1-4.4a", PROM_4A, None),
             ],
         ),
         Dat::Machine(
