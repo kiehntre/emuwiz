@@ -340,3 +340,31 @@ fn whats_new_lists_the_research_centre_and_museum_with_their_limits_and_every_ca
         .unwrap();
     assert_eq!(research.route, Route::Tool(ToolPage::ResearchCentre));
 }
+
+#[test]
+fn every_whats_new_button_opens_its_own_page() {
+    let context = egui::Context::default();
+    context.style_mut(|s| s.animation_time = 0.0);
+    for card in super::whats_new::cards() {
+        let mut app = fixture(&context);
+        app.go(card.route.clone());
+        frame(&context, &mut app, [1280.0, 900.0]);
+        let text = shown_text(&frame(&context, &mut app, [1280.0, 900.0]));
+        assert_eq!(app.router.current, card.route, "{}: stayed on its page", card.title);
+        let title = match &card.route {
+            Route::Section(section) => section.title(),
+            Route::Tool(page) => page.title(),
+            other => panic!("{}: unexpected route {other:?}", card.title),
+        };
+        assert!(
+            text.contains(title),
+            "{}: the page it opens ({title}) is not what is drawn:\n{text}",
+            card.title
+        );
+        assert!(
+            !text.contains("New in this build"),
+            "{}: still on Home",
+            card.title
+        );
+    }
+}
