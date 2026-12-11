@@ -1431,6 +1431,11 @@ impl App {
         self.simple.all_tools = false;
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
+        // Back and forward land on a game too: that game is the one being
+        // worked on.
+        if let Some(id) = self.router.current.game() {
+            self.active_game = Some(id);
+        }
         self.interacted = true;
         self.preferences_dirty = Some(Instant::now());
         self.screenshots = false;

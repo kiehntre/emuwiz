@@ -49,3 +49,28 @@ fn a_game_that_left_the_library_is_forgotten() {
     assert!(!strings.iter().any(|s| s == "Working on:"));
     assert_eq!(app.active_game, None);
 }
+
+#[test]
+fn going_back_to_a_game_makes_it_the_one_being_worked_on() {
+    let context = egui::Context::default();
+    let mut app = app_with_games(&context);
+    app.go(Route::BrowsePlayGame(1));
+    app.go(Route::Tool(ToolPage::SaveManager));
+    app.go(Route::BrowsePlayGame(2));
+    assert_eq!(app.active_game, Some(2));
+    app.back();
+    app.back();
+    assert_eq!(app.active_game, Some(1));
+}
+
+#[test]
+fn a_new_game_replaces_the_saves_search_it_filled_but_not_the_persons_own() {
+    use crate::gui_v2::save_manager::State;
+    let mut state = State::default();
+    state.start_on_game(1, "First");
+    state.start_on_game(2, "Second");
+    assert_eq!(state.search_text(), "Second");
+    state.type_search("my own words");
+    state.start_on_game(3, "Third");
+    assert_eq!(state.search_text(), "my own words");
+}

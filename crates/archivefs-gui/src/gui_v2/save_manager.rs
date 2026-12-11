@@ -378,6 +378,9 @@ pub(super) struct State {
     search: String,
     /// The game whose title already pre-filled the search, so it happens once.
     started_on: Option<i64>,
+    /// The title that pre-filled the search, so a later game may replace it
+    /// while words the person typed themselves are never overwritten.
+    seeded_title: Option<String>,
     linking: Option<String>,
     link_search: String,
     disc_notes: BTreeMap<i64, String>,
@@ -399,9 +402,21 @@ impl State {
             return;
         }
         self.started_on = Some(id);
-        if self.search.trim().is_empty() {
+        let ours = self.seeded_title.as_deref() == Some(self.search.as_str());
+        if self.search.trim().is_empty() || ours {
             self.search = title.to_string();
+            self.seeded_title = Some(title.to_string());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_text(&self) -> &str {
+        &self.search
+    }
+
+    #[cfg(test)]
+    pub(super) fn type_search(&mut self, text: &str) {
+        self.search = text.to_string();
     }
 
     /// For workers to pass first; only tests can hold it shut.
