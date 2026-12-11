@@ -616,7 +616,7 @@ impl App {
             .is_some_and(|view| !view.favourites);
         let open = self.browse_play.filters_open || working_in_collection;
         ui.horizontal(|ui| {
-            let arrow = if open { "▾" } else { "▸" };
+            let arrow = if open { "⬇" } else { "▶" };
             let header = ui.add(
                 egui::Button::new(
                     RichText::new(format!("{arrow} {title}"))

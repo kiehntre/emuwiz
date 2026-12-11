@@ -23,17 +23,19 @@ fn fake_bridge_with_status(dir: &Path, status: &str) -> RosettaBridge {
         format!(
             r#"#!/bin/sh
 echo "$1" >> "{log}"
-cat > /dev/null
+in=$(cat)
 case "$1" in
 providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080/v1","model":"m","minutes_per_game":12,"max_turns":50,"tools_ok":true,"vision":false,"has_key":true}}]}}';;
-systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":false,"reason":"no tools yet"}}}}}}';;
+systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":true,"reason":""}},"nes":{{"supported":false,"reason":"not yet"}}}}}}';;
+job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-version) echo '{{"bridge_version":2}}';;
+version) echo '{{"bridge_version":3}}';;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
 "#,
             log = dir.join("calls.txt").display(),
+            job = dir.join("job.json").display(),
             status = status
         ),
     )
@@ -174,7 +176,7 @@ fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
     let script = dir.path().join("tools/rosetta_bridge.py");
     let text = std::fs::read_to_string(&script)
         .unwrap()
-        .replace(r#""bridge_version":2"#, r#""bridge_version":1"#);
+        .replace(r#""bridge_version":3"#, r#""bridge_version":1"#);
     std::fs::write(&script, text).unwrap();
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -371,4 +373,131 @@ fn every_whats_new_button_opens_its_own_page() {
             card.title
         );
     }
+}
+
+#[test]
+fn updating_never_replaces_a_newer_research_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("rosetta_bridge.py"), "BRIDGE_VERSION = 99\n").unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.folder = dir.path().display().to_string();
+    app.rosetta.relocate();
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    app.rosetta.update_helper(&context);
+    for _ in 0..8 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    assert_eq!(
+        std::fs::read_to_string(tools.join("rosetta_bridge.py")).unwrap(),
+        "BRIDGE_VERSION = 99\n"
+    );
+    assert!(
+        app.rosetta
+            .notes
+            .iter()
+            .any(|n| n.contains("newer than the ones in this EmuWiz"))
+    );
+}
+
+fn library_archive(
+    id: i64,
+    platform: &str,
+    kind: &str,
+    path: &str,
+) -> archivefs_core::PersistedArchive {
+    let mut a = super::tests::archive(id, &format!("Disposable {id}"), Some(platform));
+    a.absolute_path = path.into();
+    a.archive_kind = kind.into();
+    a
+}
+
+const SNES: &str = "SNES";
+const MD: &str = "MegaDrive";
+
+#[test]
+fn a_game_is_matched_to_a_research_system_by_what_it_is() {
+    use super::research_centre::research_system_of as of;
+    let game = |a| super::library::Game::from_archive(a);
+    assert_eq!(
+        of(&game(library_archive(1, MD, "megadrive_rom", "/g/a.md"))),
+        Some("megadrive")
+    );
+    assert_eq!(
+        of(&game(library_archive(
+            2,
+            SNES,
+            "direct_game_image",
+            "/g/a.sfc"
+        ))),
+        Some("snes")
+    );
+    assert_eq!(
+        of(&game(library_archive(
+            3,
+            SNES,
+            "direct_game_image",
+            "/g/a.SMC"
+        ))),
+        Some("snes")
+    );
+    // not a plain game file, another platform, or another extension: never offered
+    assert_eq!(of(&game(library_archive(4, SNES, "zip", "/g/a.zip"))), None);
+    assert_eq!(
+        of(&game(library_archive(
+            5,
+            MD,
+            "direct_game_image",
+            "/g/a.sfc"
+        ))),
+        None
+    );
+    assert_eq!(
+        of(&game(library_archive(
+            6,
+            SNES,
+            "direct_game_image",
+            "/g/a.nes"
+        ))),
+        None
+    );
+}
+
+#[test]
+fn start_sends_the_chosen_system_and_only_its_plain_game_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = std::sync::Arc::new(super::library::Library::new(vec![
+        library_archive(1, SNES, "direct_game_image", "/library/Snes Game (USA).sfc"),
+        library_archive(2, MD, "megadrive_rom", "/library/Mega Game (USA).md"),
+        library_archive(3, SNES, "zip", "/library/Packed.zip"),
+    ]));
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    assert!(app.rosetta.system_ready("snes") && !app.rosetta.system_ready("nes"));
+    app.rosetta.research.system = "snes".into();
+    app.rosetta.research.mode = "documented".into();
+    // a Mega Drive game ticked earlier must not travel with an SNES run
+    app.rosetta.research.chosen_games = [1, 2, 3].into_iter().collect();
+    app.start_research(&context);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    let job = std::fs::read_to_string(dir.path().join("job.json")).unwrap();
+    assert!(job.contains("\"system\":\"snes\""), "{job}");
+    assert!(job.contains("Snes Game (USA).sfc"), "{job}");
+    assert!(
+        !job.contains("Mega Game") && !job.contains("Packed.zip"),
+        "{job}"
+    );
 }

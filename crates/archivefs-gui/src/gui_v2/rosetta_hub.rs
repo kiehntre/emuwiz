@@ -34,7 +34,7 @@ pub(super) enum Reply {
     /// The research helper's version was checked; `Err` carries what to tell the person.
     HelperChecked(Result<(), String>),
     /// The shipped helper was written into the collection's tools folder (names written).
-    HelperUpdated(Vec<String>),
+    HelperUpdated(archivefs_core::rosetta_bridge::HelperUpdate),
 }
 
 pub(super) struct Rosetta {
@@ -215,13 +215,20 @@ impl Rosetta {
                     self.bridge = Err(message);
                 }
                 Ok(Reply::HelperChecked(Ok(()))) => {}
-                Ok(Reply::HelperUpdated(names)) => {
+                Ok(Reply::HelperUpdated(update)) => {
+                    use archivefs_core::rosetta_bridge::HelperUpdate;
                     self.relocate();
                     self.job_checked = false;
-                    self.note(if names.is_empty() {
-                        "The research tools were already current".to_string()
-                    } else {
-                        format!("Research tools updated: {}", names.join(", "))
+                    self.note(match update {
+                        HelperUpdate::Installed(names) => {
+                            format!("Research tools updated: {}", names.join(", "))
+                        }
+                        HelperUpdate::AlreadyCurrent => {
+                            "The research tools were already current".to_string()
+                        }
+                        HelperUpdate::KeptNewer(v) => format!(
+                            "Your research tools (version {v}) are newer than the ones in this EmuWiz, so they were kept"
+                        ),
                     });
                 }
                 Ok(Reply::Started(id)) => {
