@@ -2411,6 +2411,12 @@ impl App {
                         )
                         .wrap(),
                     );
+                    if line.contains(super::tool_pages::rpcs3_installed::PS3_FIRMWARE_URL) {
+                        ui.hyperlink_to(
+                            "Official PlayStation 3 system software",
+                            super::tool_pages::rpcs3_installed::PS3_FIRMWARE_URL,
+                        );
+                    }
                 }
                 if play.rpcs3_missing
                     && ui

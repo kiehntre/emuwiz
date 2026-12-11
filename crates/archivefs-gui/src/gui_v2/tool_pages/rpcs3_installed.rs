@@ -293,14 +293,36 @@ impl State {
         self.message = None;
         let (binding, dev_hdd0, title_id) =
             (binding.clone(), dev_hdd0.clone(), title_id.to_string());
+        let configuration = profile.configuration_path.clone();
         let context = context.clone();
         crate::gui_v2::backend::spawn_worker(move || {
-            let _ = sender.send(installed_ps3_entry_play_command(
-                &binding, &dev_hdd0, &title_id,
-            ));
+            let _ = sender.send(match firmware_missing_guidance(&configuration) {
+                Some(guidance) => Err(guidance),
+                None => installed_ps3_entry_play_command(&binding, &dev_hdd0, &title_id),
+            });
             context.request_repaint();
         });
     }
+}
+
+/// Where Sony publishes the PS3 system software RPCS3 needs. EmuWiz never
+/// downloads or installs it.
+pub(crate) const PS3_FIRMWARE_URL: &str =
+    "https://www.playstation.com/en-us/support/hardware/ps3/system-software/";
+
+/// The plain guidance when this RPCS3 profile has no PS3 system software
+/// (firmware): RPCS3 cannot start any game without it, and its own error
+/// window is all a first-time player would otherwise see. `None` when the
+/// profile has it. Reads only; nothing is installed.
+fn firmware_missing_guidance(configuration: &Path) -> Option<String> {
+    let installed = std::fs::read_dir(configuration.join("dev_flash"))
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+    (!installed).then(|| {
+        format!(
+            "RPCS3 has no PlayStation 3 system software yet, so it cannot start any game. Download the official update file (PS3UPDAT.PUP) from {PS3_FIRMWARE_URL}, then in RPCS3 choose File > Install Firmware. EmuWiz never downloads or installs it for you."
+        )
+    })
 }
 
 /// What to tell the player when RPCS3 stops: nothing for a normal exit, and
@@ -988,6 +1010,18 @@ mod tests {
         assert!(failed.contains("stopped with an error"), "{failed}");
         assert!(failed.contains("fuse: device not found"), "{failed}");
         assert!(!failed.contains("more"), "only the first line: {failed}");
+    }
+
+    #[test]
+    fn missing_firmware_is_explained_with_the_official_link_and_present_firmware_is_not() {
+        let dir = std::env::temp_dir().join(format!("ps3-fw-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let guidance = firmware_missing_guidance(&dir).expect("no dev_flash");
+        assert!(guidance.contains(PS3_FIRMWARE_URL), "{guidance}");
+        assert!(guidance.contains("File > Install Firmware"), "{guidance}");
+        std::fs::create_dir_all(dir.join("dev_flash/sys")).unwrap();
+        assert_eq!(firmware_missing_guidance(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn profile(inventory: Ps3InstalledInventory, note: Option<&str>) -> Rpcs3InstalledProfile {
