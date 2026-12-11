@@ -211,11 +211,14 @@ impl State {
                 }
             }
         }
-        if self
+        let ended = self
             .playing
             .as_mut()
-            .is_some_and(|(_, process)| process.poll().is_some())
-        {
+            .and_then(|(_, process)| process.poll().map(ended_message));
+        if let Some(message) = ended {
+            if message.is_some() {
+                self.message = message;
+            }
             self.playing = None;
         }
     }
@@ -298,6 +301,30 @@ impl State {
             context.request_repaint();
         });
     }
+}
+
+/// What to tell the player when RPCS3 stops: nothing for a normal exit, and
+/// a plain line (with the first line RPCS3 printed) when it stopped with an
+/// error, so a start that fails at once is never silent.
+fn ended_message(
+    report: &archivefs_core::launch::process_spawn::ProcessExitReport,
+) -> Option<String> {
+    let how = match &report.status {
+        Ok(status) if status.success() => return None,
+        Ok(status) => status.to_string(),
+        Err(_) => "its exit could not be read".to_string(),
+    };
+    let first_line: String = String::from_utf8_lossy(&report.stderr)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().filter(|c| !c.is_control()).take(160).collect())
+        .unwrap_or_default();
+    Some(if first_line.is_empty() {
+        format!("RPCS3 stopped with an error ({how}).")
+    } else {
+        format!("RPCS3 stopped with an error ({how}): {first_line}")
+    })
 }
 
 /// What the page should say for a finished check. Pure, for tests.
@@ -947,6 +974,21 @@ mod tests {
     use archivefs_core::launch::rpcs3_installed::Ps3InstalledInventory;
     use archivefs_core::patch_manager::Rpcs3InstallationType;
     use std::cell::RefCell;
+
+    #[test]
+    fn a_failed_start_is_told_to_the_player_and_a_normal_exit_is_silent() {
+        use archivefs_core::launch::process_spawn::ProcessExitReport;
+        use std::os::unix::process::ExitStatusExt;
+        let report = |code: i32, stderr: &str| ProcessExitReport {
+            status: Ok(std::process::ExitStatus::from_raw(code << 8)),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        assert_eq!(ended_message(&report(0, "")), None);
+        let failed = ended_message(&report(1, "\nfuse: device not found\nmore")).unwrap();
+        assert!(failed.contains("stopped with an error"), "{failed}");
+        assert!(failed.contains("fuse: device not found"), "{failed}");
+        assert!(!failed.contains("more"), "only the first line: {failed}");
+    }
 
     fn profile(inventory: Ps3InstalledInventory, note: Option<&str>) -> Rpcs3InstalledProfile {
         Rpcs3InstalledProfile {
