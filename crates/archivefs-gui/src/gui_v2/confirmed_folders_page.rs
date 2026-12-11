@@ -58,10 +58,10 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         FolderAction::Confirm(chosen) => {
             // A folder that is away cannot be confirmed; one of them must not
             // stop the folders that can. Say how many were left for later.
-            let (here, away): (Vec<_>, Vec<_>) = chosen
-                .iter()
-                .cloned()
-                .partition(|(folder, _)| folders::reachable(folder));
+            let prober = archivefs_core::source_availability::SourceProber::live();
+            let (here, away): (Vec<_>, Vec<_>) = chosen.iter().cloned().partition(|(folder, _)| {
+                folders::reach(&prober, folder) == folders::Reach::Reachable
+            });
             if here.is_empty() {
                 return Err(away_text(&away));
             }
@@ -110,7 +110,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
 fn away_text(away: &[(PathBuf, String)]) -> String {
     match away {
         [(folder, _)] => format!(
-            "{} cannot be reached now (drive not connected, or the folder moved), so it was not confirmed. Nothing was changed there.",
+            "{} cannot be reached now (drive not connected, not answering, or the folder moved), so it was not confirmed. Nothing was changed there.",
             folder.display()
         ),
         _ => format!(
@@ -168,7 +168,7 @@ pub(super) fn offerable(candidate: &Candidate) -> bool {
     candidate.games > 0
         && candidate.mixed == 0
         && !candidate.already_confirmed
-        && candidate.reachable
+        && candidate.reachable()
 }
 
 pub(super) fn state_text(state: RuleState) -> &'static str {
@@ -289,11 +289,11 @@ impl App {
                 let ready = offered.iter().filter(|c| offerable(c)).count();
                 let away_count = offered
                     .iter()
-                    .filter(|c| !c.reachable && c.games > 0 && c.mixed == 0)
+                    .filter(|c| !c.reachable() && c.games > 0 && c.mixed == 0 && !c.already_confirmed)
                     .count();
                 if away_count > 0 {
                     ui.label(format!(
-                        "{away_count} folder{} cannot be reached now (drive not connected, or the folder moved). {} not offered until {} back.",
+                        "{away_count} folder{} cannot be reached now (drive not connected, not answering, or the folder moved). {} not offered until {} back.",
                         plural(away_count),
                         if away_count == 1 { "It is" } else { "They are" },
                         if away_count == 1 { "it is" } else { "they are" },
@@ -338,8 +338,16 @@ impl App {
                             page_kit::status_chip(ui, "Mixed: not offered", Chip::Problem);
                         } else if candidate.conflicts > 0 || candidate.left_out > 0 {
                             page_kit::status_chip(ui, "Some games keep their own", Chip::Attention);
-                        } else if !candidate.reachable && candidate.games > 0 {
-                            page_kit::status_chip(ui, "Not reachable now", Chip::Attention);
+                        } else if !candidate.reachable() && candidate.games > 0 {
+                            page_kit::status_chip(
+                                ui,
+                                if candidate.reach == folders::Reach::NotAnswering {
+                                    "Storage not answering"
+                                } else {
+                                    "Not reachable now"
+                                },
+                                Chip::Attention,
+                            );
                         } else if offerable(candidate) {
                             page_kit::status_chip(ui, "All agree", Chip::Good);
                         }
@@ -466,7 +474,7 @@ mod tests {
             conflicts,
             mixed,
             already_confirmed: false,
-            reachable: true,
+            reach: folders::Reach::Reachable,
         }
     }
 
@@ -485,9 +493,38 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_be_reached_is_not_offered() {
         let mut away = candidate(3, 0, 0, 0);
-        away.reachable = false;
+        away.reach = folders::Reach::NotAnswering;
         assert!(!offerable(&away));
         assert!(offerable(&candidate(3, 0, 0, 0)));
+    }
+
+    #[test]
+    fn storage_that_does_not_answer_is_not_reachable_and_does_not_stall_the_page() {
+        use archivefs_core::source_availability::Bounded;
+        assert_eq!(
+            folders::reach_of(Bounded::Stalled),
+            folders::Reach::NotAnswering
+        );
+        assert_eq!(
+            folders::reach_of(Bounded::BudgetSpent),
+            folders::Reach::NotAnswering
+        );
+        assert_eq!(
+            folders::reach_of(Bounded::NotStarted),
+            folders::Reach::NotAnswering
+        );
+        assert_eq!(folders::reach_of(Bounded::Absent), folders::Reach::NotThere);
+        // A real folder and a missing one, through the shared bounded reader.
+        let prober = archivefs_core::source_availability::SourceProber::live().with_own_ledger();
+        let here = tempfile::tempdir().unwrap();
+        assert_eq!(
+            folders::reach(&prober, here.path()),
+            folders::Reach::Reachable
+        );
+        assert_eq!(
+            folders::reach(&prober, &here.path().join("gone")),
+            folders::Reach::NotThere
+        );
     }
 
     #[test]
