@@ -203,6 +203,7 @@ impl App {
         // Hasheous-check reader works it out from this one file on the worker. It is not saved and is never identity evidence.
         let saved_sha1 = super::known_discoveries_view::game_sha1(g);
         let basis = super::hasheous_check::availability(g);
+        let game_path = g.archive.absolute_path.clone();
         // The earlier answered turns of this conversation go along, so a follow-up can refer back to them.
         let history: Vec<(String, String)> = r
             .thread
@@ -220,6 +221,12 @@ impl App {
             // The Museum list is a few MB: read it here on the worker, with the Cheats Centre's own loader and matching.
             let (file_sha1, how) = match saved_sha1 {
                 Some(sha1) => (Some(sha1), "catalogue check".to_string()),
+                // A game on remote or weak storage is never read just to answer a question.
+                None if archivefs_core::identity_source::hashing::storage_is_weak(&game_path) => (
+                    None,
+                    "unavailable: this game is on remote or slow storage, so EmuWiz did not read it for a question"
+                        .to_string(),
+                ),
                 None => match super::hasheous_check::work_out_sha1(
                     &basis,
                     &*super::hasheous_check::configured_roots(),
