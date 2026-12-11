@@ -170,15 +170,23 @@ impl KnownView {
                 self.refresh.failed = false;
                 match report {
                     Some(r) => {
-                        let before = r
-                            .before
-                            .map(|(n, c)| count_line(n, c))
-                            .unwrap_or_else(|| "no list".to_string());
+                        let before = r.before.map(|(n, c)| count_line(n, c)).unwrap_or_else(|| {
+                            if r.previous_kept {
+                                "a list this version could not read".to_string()
+                            } else {
+                                "no list".to_string()
+                            }
+                        });
                         self.refresh.note = format!(
-                            "Refreshed: {before} to {}. The old list is kept; you can undo this.",
-                            count_line(r.after.0, r.after.1)
+                            "Refreshed: {before} to {}. {}",
+                            count_line(r.after.0, r.after.1),
+                            if r.previous_kept {
+                                "The old list is kept; you can undo this."
+                            } else {
+                                "There was no earlier list to keep."
+                            }
                         );
-                        self.refresh.undo_ready = true;
+                        self.refresh.undo_ready = r.previous_kept;
                     }
                     None => {
                         self.refresh.note = "Undone: your previous list is back.".to_string();

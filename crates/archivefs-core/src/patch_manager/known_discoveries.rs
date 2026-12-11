@@ -605,6 +605,9 @@ pub struct RefreshReport {
     /// Entries per group (see [`MuseumKind::ALL`]) in the file replaced, when
     /// there was a readable one.
     pub before: Option<(usize, [usize; 4])>,
+    /// Whether a list was in place and is now kept as the previous list
+    /// (true even when it could not be read as a list).
+    pub previous_kept: bool,
     pub after: (usize, [usize; 4]),
     pub skipped: usize,
 }
@@ -612,22 +615,51 @@ pub struct RefreshReport {
 /// The name of the kept copy of the list a refresh replaced.
 pub const PREVIOUS_LIST_NAME: &str = "index.json.previous";
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), KnownDiscoveriesError> {
+/// Create `folder/<stem>.<pid>.<nanos>.tmp` exclusively (never following or
+/// truncating an existing path, so a planted link cannot be written through),
+/// fill it, flush it and return its path. The caller renames it into place.
+fn stage_private(
+    folder: &Path,
+    stem: &str,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, KnownDiscoveriesError> {
     use std::io::Write;
     let io = |e: std::io::Error| KnownDiscoveriesError::Unreadable(e.to_string());
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).map_err(io)?;
-    file.write_all(bytes).map_err(io)?;
-    file.sync_all().map_err(io)
+    for attempt in 0..8u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let path = folder.join(format!(
+            ".{stem}.{}.{nanos}.{attempt}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
+            Ok(mut file) => {
+                let done = file.write_all(bytes).and_then(|()| file.sync_all());
+                if let Err(error) = done {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(io(error));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(KnownDiscoveriesError::Unreadable(
+        "could not create a private staging file".to_string(),
+    ))
 }
 
 /// Replace the list at `dest` with the list at `source`, but only if `source`
-/// loads cleanly and has entries. The old list is kept as
-/// [`PREVIOUS_LIST_NAME`] beside it (one step of Undo) and the new one is put
-/// in place atomically, so a failure leaves the old list untouched.
+/// loads cleanly and has entries. Whatever is at `dest` now (even a list that
+/// no longer parses) is first kept byte for byte as [`PREVIOUS_LIST_NAME`]
+/// beside it (one step of Undo), and the new list is put in place atomically,
+/// so a failure leaves the old list untouched.
 pub fn refresh_known_discoveries(
     source: &Path,
     dest: &Path,
@@ -644,20 +676,39 @@ pub fn refresh_known_discoveries(
         .parent()
         .ok_or_else(|| KnownDiscoveriesError::Unreadable("the list has no folder".to_string()))?;
     std::fs::create_dir_all(folder).map_err(io)?;
-    let before = load_known_discoveries(dest)
-        .ok()
+    // A missing list is a first install; anything else that cannot be read
+    // as a plain file is refused rather than replaced.
+    let old_bytes = match std::fs::symlink_metadata(dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io(e)),
+        Ok(_) => Some(read_list_bytes(dest)?),
+    };
+    let before = old_bytes
+        .as_deref()
+        .and_then(|b| parse_known_discoveries(b).ok())
         .map(|old| (old.len(), old.kind_counts()));
-    let staged = folder.join("index.json.new");
-    write_private(&staged, &bytes)?;
-    if before.is_some() {
-        let old_bytes = read_list_bytes(dest)?;
-        let previous_staged = folder.join("index.json.previous.new");
-        write_private(&previous_staged, &old_bytes)?;
-        std::fs::rename(&previous_staged, folder.join(PREVIOUS_LIST_NAME)).map_err(io)?;
+    let staged = stage_private(folder, "index.json", &bytes)?;
+    if let Some(old_bytes) = &old_bytes {
+        let previous_staged = match stage_private(folder, "index.json.previous", old_bytes) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(error);
+            }
+        };
+        if let Err(error) = std::fs::rename(&previous_staged, folder.join(PREVIOUS_LIST_NAME)) {
+            let _ = std::fs::remove_file(&previous_staged);
+            let _ = std::fs::remove_file(&staged);
+            return Err(io(error));
+        }
     }
-    std::fs::rename(&staged, dest).map_err(io)?;
+    if let Err(error) = std::fs::rename(&staged, dest) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(io(error));
+    }
     Ok(RefreshReport {
         before,
+        previous_kept: old_bytes.is_some(),
         after: (new.len(), new.kind_counts()),
         skipped: new.skipped,
     })
@@ -671,7 +722,9 @@ pub fn undo_refresh(dest: &Path) -> Result<(), KnownDiscoveriesError> {
         .parent()
         .ok_or_else(|| KnownDiscoveriesError::Unreadable("the list has no folder".to_string()))?;
     let previous = folder.join(PREVIOUS_LIST_NAME);
-    load_known_discoveries(&previous)?;
+    // The kept list is the person's own earlier file, restored as it was
+    // even if it is one this version cannot read; it only has to be a plain file.
+    read_list_bytes(&previous)?;
     std::fs::rename(&previous, dest).map_err(io)
 }
 
@@ -1453,5 +1506,43 @@ mod tests {
             Some("Verified in the test host, not launchable yet")
         );
         assert!(list.entries[1].has_kind(MuseumKind::Playable));
+    }
+
+    #[test]
+    fn refresh_never_writes_through_a_planted_link_and_keeps_an_unreadable_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("known-discoveries");
+        std::fs::create_dir_all(&folder).unwrap();
+        let dest = folder.join("index.json");
+        let src = dir.path().join("new.json");
+        let one = entry_json("a", "G", "S", "known_untested", "");
+        std::fs::write(&src, format!(r#"{{"version":2,"entries":[{one}]}}"#)).unwrap();
+        // Old predictable staging names planted as links to an unrelated file.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"precious").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&victim, folder.join("index.json.new")).unwrap();
+            std::os::unix::fs::symlink(&victim, folder.join("index.json.previous.new")).unwrap();
+        }
+        // The current list no longer parses: it must still be kept, not lost.
+        std::fs::write(&dest, b"{this is not json").unwrap();
+        let report = refresh_known_discoveries(&src, &dest).unwrap();
+        assert!(report.before.is_none() && report.previous_kept);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert_eq!(
+            std::fs::read(folder.join(PREVIOUS_LIST_NAME)).unwrap(),
+            b"{this is not json"
+        );
+        assert_eq!(load_known_discoveries(&dest).unwrap().len(), 1);
+        undo_refresh(&dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"{this is not json");
+        // No staging files are left behind.
+        let leftovers = std::fs::read_dir(&folder)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }
