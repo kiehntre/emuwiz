@@ -305,6 +305,16 @@ pub struct Candidate {
     /// mixed and is not offered.
     pub mixed: usize,
     pub already_confirmed: bool,
+    /// Whether the folder can be reached now. A folder that is away (a drive
+    /// not mounted, a stale path) cannot be confirmed, and is shown that way
+    /// instead of offering a button that can only refuse.
+    pub reachable: bool,
+}
+
+/// Whether `folder` can be confirmed now: it is there, on storage that can be
+/// bound to the rule.
+pub fn reachable(folder: &Path) -> bool {
+    SourceRootBinding::inspect(folder).is_some()
 }
 
 /// The folders the library's folder-based systems came from, each with what
@@ -336,6 +346,7 @@ pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate
                 left_out: 0,
                 conflicts: 0,
                 mixed: 0,
+                reachable: false,
             });
         if format_fits(game.direct, &game.path, platform) {
             entry.games += 1;
@@ -368,6 +379,7 @@ pub fn preview(database: &Database, store: &Path) -> crate::Result<Vec<Candidate
         if let Some(candidate) = found.get_mut(&(folder, platform)) {
             candidate.conflicts = conflicts;
             candidate.mixed = mixed;
+            candidate.reachable = reachable(&candidate.folder);
         }
     }
     Ok(found.into_values().collect())
