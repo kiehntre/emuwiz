@@ -96,8 +96,8 @@ pub struct KnownProvenance {
     pub reuse: Vec<String>,
 }
 
-/// What a person is looking at in the Museum. Exactly one per entry; the
-/// first that applies wins, so a limit is never hidden behind "playable".
+/// A Museum filter. Independent: one entry can be in several (playable with
+/// an unsolved side, or playable on one emulator with a known limit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MuseumKind {
     /// Verified, with a launch recipe, and nothing known to stop it working.
@@ -239,7 +239,8 @@ pub enum LaunchRefusal {
 }
 
 const MAX_LAUNCH_OPTIONS: usize = 16;
-const MAX_LAUNCH_TEXT: usize = 400;
+/// Steps are written instructions shown to a person, never run: long ones are fine.
+const MAX_LAUNCH_TEXT: usize = 2000;
 
 impl KnownLaunch {
     /// A core name is `name_libretro` in lowercase letters, digits and `_`;
@@ -275,7 +276,7 @@ impl KnownLaunch {
             .iter()
             .chain(&self.needs)
             .any(|s| s.len() > MAX_LAUNCH_TEXT || s.chars().any(char::is_control))
-            || self.steps.len() > 32
+            || self.steps.len() > 64
             || self.needs.len() > 16
         {
             return Err(LaunchRefusal::TooMuchText);
@@ -404,17 +405,46 @@ impl KnownDiscovery {
             .collect()
     }
 
-    /// The Museum group this entry belongs to.
-    pub fn kind(&self) -> MuseumKind {
-        if !self.compat_issue.trim().is_empty() {
-            MuseumKind::Limited
-        } else if self.mystery.is_some() || self.tier() == Some(Tier::Lead) {
-            MuseumKind::Mystery
-        } else if self.playable_gap().is_none() {
-            MuseumKind::Playable
-        } else {
-            MuseumKind::Documented
+    /// Whether the entry belongs to a Museum group. The groups are
+    /// independent filters: a discovery can be playable and still have an
+    /// unsolved side, and is found under either.
+    pub fn has_kind(&self, kind: MuseumKind) -> bool {
+        let limited = !self.compat_issue.trim().is_empty();
+        let playable = !limited && self.playable_gap().is_none();
+        let mystery = self.mystery.is_some() || self.tier() == Some(Tier::Lead);
+        match kind {
+            MuseumKind::Limited => limited,
+            MuseumKind::Playable => playable,
+            MuseumKind::Mystery => mystery,
+            MuseumKind::Documented => !limited && !playable && !mystery,
         }
+    }
+
+    /// Every group this entry belongs to (at least one).
+    pub fn kinds(&self) -> Vec<MuseumKind> {
+        MuseumKind::ALL
+            .into_iter()
+            .filter(|k| self.has_kind(*k))
+            .collect()
+    }
+
+    /// The most important group, for places that show only one.
+    pub fn kind(&self) -> MuseumKind {
+        [
+            MuseumKind::Limited,
+            MuseumKind::Playable,
+            MuseumKind::Mystery,
+        ]
+        .into_iter()
+        .find(|k| self.has_kind(*k))
+        .unwrap_or(MuseumKind::Documented)
+    }
+
+    /// Whether the discovery's recipe was verified in real RetroArch. A
+    /// complete recipe alone does not say activation worked through EmuWiz.
+    pub fn recipe_verified_in_retroarch(&self) -> bool {
+        self.verification == "retroarch_verified"
+            || self.launch.as_ref().is_some_and(KnownLaunch::verified_in_retroarch)
     }
 
     /// Why a verified entry cannot be opened from the Museum yet, or `None`
@@ -687,8 +717,10 @@ impl KnownDiscoveries {
     pub fn kind_counts(&self) -> [usize; 4] {
         let mut counts = [0; 4];
         for entry in &self.entries {
-            if let Some(i) = MuseumKind::ALL.iter().position(|k| *k == entry.kind()) {
-                counts[i] += 1;
+            for (i, kind) in MuseumKind::ALL.iter().enumerate() {
+                if entry.has_kind(*kind) {
+                    counts[i] += 1;
+                }
             }
         }
         counts
@@ -716,7 +748,7 @@ impl KnownDiscoveries {
         let mut playable: Vec<&KnownDiscovery> = self
             .entries
             .iter()
-            .filter(|entry| entry.kind() == MuseumKind::Playable)
+            .filter(|entry| entry.has_kind(MuseumKind::Playable))
             .collect();
         playable.sort_by_key(|entry| {
             (
@@ -766,7 +798,7 @@ impl KnownDiscoveries {
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
-            .filter(|entry| kind.is_none_or(|k| entry.kind() == k))
+            .filter(|entry| kind.is_none_or(|k| entry.has_kind(k)))
             .filter(|entry| system.is_none_or(|name| entry.system == name))
             .filter(|entry| {
                 let hay = normalise(&format!(
@@ -1024,9 +1056,11 @@ mod tests {
         };
         assert_eq!(by(MuseumKind::Playable), ["a"]);
         assert_eq!(by(MuseumKind::Documented), ["b"]);
-        assert_eq!(by(MuseumKind::Mystery).len(), 2);
+        // Independent filters: the limited entry d also has an unsolved card.
+        assert_eq!(by(MuseumKind::Mystery).len(), 3);
         assert_eq!(by(MuseumKind::Limited), ["d"]);
-        assert_eq!(list.kind_counts(), [1, 1, 2, 1]);
+        assert_eq!(list.kind_counts(), [1, 1, 3, 1]);
+        assert_eq!(list.search("lim", 9)[0].kinds().len(), 2);
         let _ = kind;
         // A mystery keeps its own tier: the card never upgrades verification.
         let c = list.browse("mys", None, 9)[0];
@@ -1202,6 +1236,8 @@ mod tests {
         assert_eq!(gap("b"), Some("No launch recipe yet"));
         assert!(gap("c").unwrap().contains("incomplete"));
         assert_eq!(list.kind_counts(), [1, 3, 1, 0]);
+        assert!(list.entries[0].recipe_verified_in_retroarch());
+        assert!(!list.entries[1].recipe_verified_in_retroarch());
     }
 
     #[test]
@@ -1297,5 +1333,21 @@ mod tests {
                 .before
                 .is_none()
         );
+    }
+
+    #[test]
+    fn long_steps_are_accepted_and_playable_and_unsolved_are_independent() {
+        let long = "x".repeat(900);
+        let extra = format!(
+            r#","launch":{{"core":"parallel_n64_libretro","rom_sha1":"3837f44cda784b466c9a2d99df70d77c322b97a0","steps":["{long}"]}},"mystery":{{"what_we_know":["part of it is unsolved"]}}"#
+        );
+        let list = list_of(&[entry_json("a", "Paper Mario", "S", "verified", &extra)]);
+        let entry = &list.entries[0];
+        assert_eq!(entry.launch.as_ref().unwrap().validate(), Ok(()));
+        // Independent filters: found as Playable and as Unsolved.
+        assert!(entry.has_kind(MuseumKind::Playable));
+        assert!(entry.has_kind(MuseumKind::Mystery));
+        assert!(!entry.has_kind(MuseumKind::Documented));
+        assert!(entry.mystery.is_some(), "the card is still shown");
     }
 }

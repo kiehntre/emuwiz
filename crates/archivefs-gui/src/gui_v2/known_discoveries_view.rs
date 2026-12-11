@@ -175,7 +175,7 @@ impl KnownView {
                             .map(|(n, c)| count_line(n, c))
                             .unwrap_or_else(|| "no list".to_string());
                         self.refresh.note = format!(
-                            "Refreshed: {before} → {}. The old list is kept; you can undo this.",
+                            "Refreshed: {before} to {}. The old list is kept; you can undo this.",
                             count_line(r.after.0, r.after.1)
                         );
                         self.refresh.undo_ready = true;
@@ -279,11 +279,24 @@ impl KnownView {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
+        self.show_with(ui, game, true);
+    }
+
+    /// The Museum page: its own header already names the page, so the
+    /// repeated heading and blurb are left out and the list starts higher.
+    pub(super) fn show_in_museum(&mut self, ui: &mut egui::Ui) {
+        self.show_with(ui, None, false);
+    }
+
+    fn show_with(&mut self, ui: &mut egui::Ui, game: Option<&Game>, heading: bool) {
         self.poll(ui.ctx());
         self.explore.poll(ui.ctx());
         self.poll_refresh(ui.ctx());
-        kit::section_title(ui, "4 · Known discoveries");
-        ui.label(
+        if heading {
+            kit::section_title(ui, "4 · Known discoveries");
+        }
+        if heading {
+            ui.label(
             egui::RichText::new(
                 "Hidden developer features, menus, passwords and codes. Each entry says how far it is \
                  established: Verified (tested), Research finding, Unresolved lead, or Known, not \
@@ -293,6 +306,7 @@ impl KnownView {
             .size(kit::BODY)
             .color(blue::SECONDARY_TEXT),
         );
+        }
         ui.add_space(6.0);
         let mut choose = false;
         self.refresh_controls(ui);
@@ -418,13 +432,13 @@ impl KnownView {
             egui::RichText::new(match self.kind {
                 None => "Search, or pick a group to browse it.",
                 Some(MuseumKind::Playable) => {
-                    "Verified discoveries you can open in a disposable session with Explore."
+                    "Verified discoveries with a complete recipe, to open in a disposable session with Explore. A discovery can also be unsolved: it shows in both."
                 }
                 Some(MuseumKind::Documented) => {
                     "Findings and published codes to read; nobody here has made them playable."
                 }
                 Some(MuseumKind::Mystery) => {
-                    "Unfinished discoveries: what is known, what was tried and where to look next."
+                    "Unfinished discoveries and leads: what is known, what was tried and where to look next. Some are also playable."
                 }
                 Some(MuseumKind::Limited) => {
                     "Discoveries the emulator cannot show yet: Explore is not offered."
@@ -655,12 +669,28 @@ fn row(
                     .color(blue::PRIMARY_TEXT),
             );
             kit::status_chip(ui, tier.label(), chip);
-            match entry.kind() {
-                MuseumKind::Playable => kit::status_chip(ui, "Playable", Chip::Good),
-                MuseumKind::Documented => kit::status_chip(ui, "Documented", Chip::Neutral),
-                MuseumKind::Mystery => kit::status_chip(ui, "Unsolved mystery", Chip::Attention),
-                MuseumKind::Limited => kit::status_chip(ui, "Emulator limit", Chip::Problem),
-            };
+            for kind in entry.kinds() {
+                match kind {
+                    MuseumKind::Playable => kit::status_chip(ui, "Playable", Chip::Good),
+                    MuseumKind::Documented => kit::status_chip(ui, "Documented", Chip::Neutral),
+                    MuseumKind::Mystery => {
+                        kit::status_chip(ui, "Unsolved mystery", Chip::Attention)
+                    }
+                    MuseumKind::Limited => kit::status_chip(ui, "Emulator limit", Chip::Problem),
+                };
+            }
+            if entry.has_kind(MuseumKind::Playable) {
+                // A complete recipe is not proof that activation worked in EmuWiz.
+                kit::status_chip(
+                    ui,
+                    if entry.recipe_verified_in_retroarch() {
+                        "Recipe checked in RetroArch · not yet shown working through EmuWiz"
+                    } else {
+                        "Recipe checked headless only · not yet shown working through EmuWiz"
+                    },
+                    Chip::Neutral,
+                );
+            }
             if entry.tier() == Some(KnownTier::Verified)
                 && let Some(gap) = entry.playable_gap()
             {

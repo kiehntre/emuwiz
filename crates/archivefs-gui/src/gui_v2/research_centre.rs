@@ -483,7 +483,7 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.cheats_centre.known.show(ui, None);
+                self.cheats_centre.known.show_in_museum(ui);
             });
     }
 }
