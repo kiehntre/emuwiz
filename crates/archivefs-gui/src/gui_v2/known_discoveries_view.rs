@@ -181,7 +181,7 @@ impl KnownView {
                         self.refresh.undo_ready = true;
                     }
                     None => {
-                        self.refresh.note = "Put the previous list back.".to_string();
+                        self.refresh.note = "Undone: your previous list is back.".to_string();
                         self.refresh.undo_ready = false;
                     }
                 }
@@ -382,7 +382,7 @@ impl KnownView {
             if self.for_game.is_empty() {
                 ui.label(
                     egui::RichText::new(
-                        "Nothing in your list has this exact system and game name. Other regions \\
+                        "Nothing in your list has this exact system and game name. Other regions \
                          and revisions are never matched by name.",
                     )
                     .size(kit::BODY),
@@ -390,7 +390,7 @@ impl KnownView {
             } else {
                 ui.label(
                     egui::RichText::new(
-                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \\
+                        "Only an entry whose complete SHA-1 equals your file's is confirmed. \
                          Nothing here is applied for you: read it and try it yourself.",
                     )
                     .size(kit::SMALL)
@@ -523,6 +523,72 @@ impl KnownView {
             row(ui, entry, None, false, &mut env);
         }
     }
+}
+
+/// A status chip that moves to the next line when it would not fit. Without
+/// this a chip at the end of a full line is squeezed to a sliver and wraps
+/// one letter per line, making the card enormously tall and blank.
+fn wrap_chip(ui: &mut egui::Ui, text: &str, tone: Chip) {
+    let wanted = ui
+        .painter()
+        .layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(kit::SMALL),
+            egui::Color32::WHITE,
+        )
+        .size()
+        .x
+        + 40.0;
+    if ui.available_width() < wanted.min(ui.max_rect().width()) {
+        ui.end_row();
+    }
+    kit::status_chip(ui, text, tone);
+}
+
+/// Text that fits is shown whole; a long note shows its start and the rest
+/// opens on request, so a page of verified entries stays readable.
+fn long_text(
+    ui: &mut egui::Ui,
+    id: &str,
+    part: &str,
+    title: &str,
+    text: &str,
+    size: f32,
+    subdued: bool,
+) {
+    const SHOWN: usize = 260;
+    let colour = if subdued {
+        blue::SECONDARY_TEXT
+    } else {
+        blue::PRIMARY_TEXT
+    };
+    if text.chars().count() <= SHOWN + 60 {
+        let line = if subdued {
+            format!("{title}: {text}")
+        } else {
+            text.to_string()
+        };
+        ui.label(egui::RichText::new(line).size(size).color(colour));
+        return;
+    }
+    let start: String = text.chars().take(SHOWN).collect();
+    let start = start.trim_end();
+    ui.label(
+        egui::RichText::new(format!("{start}…"))
+            .size(size)
+            .color(colour),
+    );
+    egui::CollapsingHeader::new(
+        egui::RichText::new(format!(
+            "{title}: show all ({} characters)",
+            text.chars().count()
+        ))
+        .size(kit::SMALL),
+    )
+    .id_salt((id, part))
+    .show(ui, |ui| {
+        ui.label(egui::RichText::new(text).size(size).color(colour));
+    });
 }
 
 /// The unfinished-discovery card: what is known, what was tried, where to
@@ -668,49 +734,38 @@ fn row(
                     .strong()
                     .color(blue::PRIMARY_TEXT),
             );
-            kit::status_chip(ui, tier.label(), chip);
+            wrap_chip(ui, tier.label(), chip);
             for kind in entry.kinds() {
                 match kind {
-                    MuseumKind::Playable => kit::status_chip(ui, "Playable", Chip::Good),
-                    MuseumKind::Documented => kit::status_chip(ui, "Documented", Chip::Neutral),
-                    MuseumKind::Mystery => {
-                        kit::status_chip(ui, "Unsolved mystery", Chip::Attention)
-                    }
-                    MuseumKind::Limited => kit::status_chip(ui, "Emulator limit", Chip::Problem),
+                    MuseumKind::Playable => wrap_chip(ui, "Playable", Chip::Good),
+                    MuseumKind::Documented => wrap_chip(ui, "Documented", Chip::Neutral),
+                    MuseumKind::Mystery => wrap_chip(ui, "Unsolved mystery", Chip::Attention),
+                    MuseumKind::Limited => wrap_chip(ui, "Emulator limit", Chip::Problem),
                 };
-            }
-            if entry.has_kind(MuseumKind::Playable) {
-                // A complete recipe is not proof that activation worked in EmuWiz.
-                kit::status_chip(
-                    ui,
-                    if entry.recipe_verified_in_retroarch() {
-                        "Recipe checked in RetroArch · not yet shown working through EmuWiz"
-                    } else {
-                        "Recipe checked headless only · not yet shown working through EmuWiz"
-                    },
-                    Chip::Neutral,
-                );
             }
             if entry.tier() == Some(KnownTier::Verified)
                 && let Some(gap) = entry.playable_gap()
             {
-                kit::status_chip(ui, &format!("Verified · {gap}"), Chip::Attention);
+                let chip = if gap.starts_with("Verified") {
+                    gap.to_string()
+                } else {
+                    format!("Verified · {gap}")
+                };
+                wrap_chip(ui, &chip, Chip::Attention);
             }
             if let Some(provenance) = &entry.provenance {
                 match provenance.class.as_str() {
-                    "rosetta_finding" => kit::status_chip(ui, "Our own finding", Chip::Neutral),
-                    "publicly_documented" => {
-                        kit::status_chip(ui, "Public reference (link only)", Chip::Neutral)
-                    }
-                    _ => kit::status_chip(ui, "Source not classified", Chip::Neutral),
+                    "rosetta_finding" => wrap_chip(ui, "Our finding", Chip::Neutral),
+                    "publicly_documented" => wrap_chip(ui, "Public reference", Chip::Neutral),
+                    _ => wrap_chip(ui, "Source not classified", Chip::Neutral),
                 };
             }
             match fit {
                 Some(KnownFit::Exact) => {
-                    kit::status_chip(ui, "Matches your file exactly", Chip::Good);
+                    wrap_chip(ui, "Matches your file exactly", Chip::Good);
                 }
                 Some(_) => {
-                    kit::status_chip(
+                    wrap_chip(
                         ui,
                         "Same title, not confirmed for your file",
                         Chip::Attention,
@@ -764,14 +819,26 @@ fn row(
                 .color(blue::SECONDARY_TEXT),
             );
         }
+        if entry.has_kind(MuseumKind::Playable) {
+            // A complete recipe is not proof that activation worked in EmuWiz.
+            ui.label(
+                egui::RichText::new(if entry.recipe_verified_in_retroarch() {
+                    "Recipe checked in RetroArch. Not yet shown working through EmuWiz."
+                } else {
+                    "Recipe checked in the test host only. Not yet shown working through EmuWiz."
+                })
+                .size(kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+            );
+        }
         let loading = entry.loading_level();
         if loading != KnownLoading::NotStated {
             ui.horizontal_wrapped(|ui| {
                 match loading {
                     KnownLoading::RetroArch => {
-                        kit::status_chip(ui, "Loading verified in RetroArch", Chip::Good)
+                        wrap_chip(ui, "Loading verified in RetroArch", Chip::Good)
                     }
-                    _ => kit::status_chip(
+                    _ => wrap_chip(
                         ui,
                         "Verified in the emulator core only, not yet in RetroArch",
                         Chip::Attention,
@@ -779,29 +846,41 @@ fn row(
                 };
                 match entry.exploration_level() {
                     KnownExploration::Verified => {
-                        kit::status_chip(ui, "Playable exploration verified", Chip::Good)
+                        wrap_chip(ui, "Playable exploration verified", Chip::Good)
                     }
                     KnownExploration::Partly => {
-                        kit::status_chip(ui, "Exploration partly verified", Chip::Attention)
+                        wrap_chip(ui, "Exploration partly verified", Chip::Attention)
                     }
                     KnownExploration::NotReproduced => {
-                        kit::status_chip(ui, "Exploration not reproduced", Chip::Problem)
+                        wrap_chip(ui, "Exploration not reproduced", Chip::Problem)
                     }
                     KnownExploration::Untested => {
-                        kit::status_chip(ui, "Exploration not tested", Chip::Neutral)
+                        wrap_chip(ui, "Exploration not tested", Chip::Neutral)
                     }
                 };
             });
         }
         if !entry.tested.is_empty() {
-            ui.label(
-                egui::RichText::new(format!("Tested: {}", entry.tested))
-                    .size(kit::SMALL)
-                    .color(blue::SECONDARY_TEXT),
+            long_text(
+                ui,
+                &entry.id,
+                "tested",
+                "Tested",
+                &entry.tested,
+                kit::SMALL,
+                true,
             );
         }
         if !entry.text.is_empty() {
-            ui.label(egui::RichText::new(&entry.text).size(kit::BODY));
+            long_text(
+                ui,
+                &entry.id,
+                "text",
+                "Details",
+                &entry.text,
+                kit::BODY,
+                false,
+            );
             if kit::secondary_button(ui, "Copy steps").clicked() {
                 ui.ctx().copy_text(entry.text.clone());
             }
