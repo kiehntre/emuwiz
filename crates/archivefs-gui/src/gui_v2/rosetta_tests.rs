@@ -418,7 +418,7 @@ fn a_question_about_the_ticked_game_reaches_the_model_with_the_games_identity_an
     let text = answer_text(&frame(&context, &mut app, [1280.0, 1400.0]));
     assert!(text.contains("The fake model answers."), "{text}");
     assert!(
-        text.contains("1 finding(s) recorded for this exact file"),
+        text.contains("1 finding(s) matched to this exact file by its SHA-1"),
         "{text}"
     );
     assert!(text.contains("Nothing was changed"), "{text}");
@@ -535,7 +535,10 @@ fn markdown_stars_in_an_answer_are_not_shown() {
         frame(&context, &mut app, [1280.0, 1400.0]);
     }
     let text = answer_text(&frame(&context, &mut app, [1280.0, 1400.0]));
-    assert!(text.contains("A sound test exists in Comix Zone."), "{text}");
+    assert!(
+        text.contains("A sound test exists in Comix Zone."),
+        "{text}"
+    );
     assert!(!text.contains('*'), "{text}");
 }
 
