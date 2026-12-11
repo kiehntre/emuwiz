@@ -2969,11 +2969,9 @@ fn selecting_every_disc_of_a_playlist_led_set_renames_the_set_and_one_disc_is_re
         )
     };
     let partial = preview(&discs[..1]);
-    let reason = partial[0]
-        .preview
-        .as_ref()
-        .err()
-        .expect("one disc alone is refused");
+    let Err(reason) = partial[0].preview.as_ref() else {
+        panic!("one disc alone is refused");
+    };
     assert!(reason.contains("names this file"), "{reason}");
 
     let rows = preview(&discs);

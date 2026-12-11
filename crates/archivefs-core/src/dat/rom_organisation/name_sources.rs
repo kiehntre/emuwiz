@@ -514,6 +514,7 @@ fn lead_disc_sets(games: &[RuleGame]) -> Vec<RuleGame> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_by_rule_streaming_inner(
     database: &crate::Database,
     games: &[RuleGame],
