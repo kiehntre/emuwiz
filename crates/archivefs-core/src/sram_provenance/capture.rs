@@ -529,13 +529,13 @@ impl Prepared {
                 }
                 let explanation = match (self.cheats.is_some(), continues.is_some()) {
                     (true, _) => {
-                        "Blue observed this verified cartridge's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."
+                        "Blue observed this confirmed game file's SRAM being written to this file during Play with cheats, after the save was backed up. These exact bytes are linked to that session and were made with cheats. Restore and save-state compatibility require separate checks."
                     }
                     (false, true) => {
-                        "Blue observed this verified cartridge's SRAM being written to this file, continuing a save you confirmed as this game's. What was observed starts at your confirmation, not before it. Restore and save-state compatibility require separate checks."
+                        "Blue observed this confirmed game file's SRAM being written to this file, continuing a save you confirmed as this game's. What was observed starts at your confirmation, not before it. Restore and save-state compatibility require separate checks."
                     }
                     (false, false) => {
-                        "Blue observed this verified cartridge's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."
+                        "Blue observed this confirmed game file's SRAM being written to this file. These exact bytes are linked to that session. Restore and save-state compatibility require separate checks."
                     }
                 };
                 origins.push(SramOrigin {
@@ -1024,7 +1024,7 @@ pub(super) fn cartridge_of(
             e.kind == crate::game_identity::IdentityKind::LooseRomSha256
                 && e.status == crate::game_identity::IdentityStatus::Verified
         })
-        .ok_or("Fresh verified cartridge bytes unavailable")?
+        .ok_or("The game file could not be confirmed again just now")?
         .clone();
     let (file, rom) = game_object(game_path)?;
     // The verified bytes are the file's own, or (S6) those of the one
