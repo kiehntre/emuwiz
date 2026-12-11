@@ -4464,7 +4464,8 @@ impl App {
         });
         if std::mem::take(&mut self.rosetta.setup_from_research) {
             // Arrived from the Research Centre: open this section and bring it into view, and offer the way back.
-            let id = ui.make_persistent_id("settings_ai_providers");
+            // The header hashes its salt as an `Id`, so this must too, or it would open a state the header never reads.
+            let id = ui.make_persistent_id(egui::Id::new("settings_ai_providers"));
             let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(),
                 id,
