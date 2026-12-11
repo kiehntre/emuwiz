@@ -1127,7 +1127,16 @@ impl<'a> Resolver<'a> {
         let game = self.graph.game(index);
         let mut out = Vec::new();
 
-        if let DeclaredName::Named(name) = declared_name(&game.sample_of) {
+        // MAME 0.174 writes a stray `sampleof` (copied from an unrelated
+        // machine) on device nodes. A device that declares no `<sample>` has
+        // no sample files to require, so its `sampleof` alone is not a
+        // dependency; an ordinary machine's `sampleof` still is, and a device
+        // that does declare samples keeps them.
+        let device_without_samples =
+            matches!(parse_flag(&game.is_device), Flag::Yes) && game.samples.is_empty();
+        if device_without_samples {
+            // nothing to require
+        } else if let DeclaredName::Named(name) = declared_name(&game.sample_of) {
             out.push(DependencyRequirement {
                 kind: DependencyKind::Sample,
                 target: DependencyTarget::SampleSet {

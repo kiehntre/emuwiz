@@ -49,8 +49,12 @@ enum Dat<'a> {
     Machine(
         &'a str,
         Option<&'a str>,
+        Vec<&'a str>,
         Vec<(&'a str, &'a [u8], Option<&'a str>)>,
     ),
+    /// A MAME device node as MAME 0.174 writes it: `isdevice="yes"` and a
+    /// stray `sampleof` copied from an unrelated machine, with no samples.
+    Device(&'a str),
 }
 
 fn crc32_hex(bytes: &[u8]) -> String {
@@ -84,7 +88,11 @@ fn dat_xml(entries: &[Dat<'_>]) -> String {
                     .collect();
                 format!(r#"<game name="{game}">{roms}</game>"#)
             }
-            Dat::Machine(machine, cloneof, roms) => {
+            Dat::Machine(machine, cloneof, devices, roms) => {
+                let devices: String = devices
+                    .iter()
+                    .map(|device| format!(r#"<device_ref name="{device}"/>"#))
+                    .collect();
                 let roms: String = roms
                     .iter()
                     .map(|(rom, bytes, merge)| {
@@ -98,7 +106,12 @@ fn dat_xml(entries: &[Dat<'_>]) -> String {
                     })
                     .collect();
                 let clone = cloneof.map_or(String::new(), |c| format!(r#" cloneof="{c}" romof="{c}""#));
-                format!(r#"<machine name="{machine}"{clone}><description>{machine}</description>{roms}</machine>"#)
+                format!(r#"<machine name="{machine}"{clone}><description>{machine}</description>{roms}{devices}</machine>"#)
+            }
+            Dat::Device(name) => {
+                format!(
+                    r#"<machine name="{name}" isdevice="yes" sampleof="005" runnable="no"><description>{name}</description></machine>"#
+                )
             }
             Dat::FilenameOnly(game, rom, size) => {
                 format!(r#"<game name="{game}"><rom name="{rom}" size="{size}"/></game>"#)
@@ -1849,6 +1862,7 @@ fn puckman_and_pacman_clone() -> Vec<Dat<'static>> {
         Dat::Machine(
             "puckman",
             None,
+            vec![],
             vec![
                 ("puckman.5e", PUCK_5E, None),
                 ("pm1-1.7f", PROM_7F, None),
@@ -1858,12 +1872,14 @@ fn puckman_and_pacman_clone() -> Vec<Dat<'static>> {
         Dat::Machine(
             "pacman",
             Some("puckman"),
+            vec!["z80"],
             vec![
                 ("pacman.5e", PAC_5E, None),
                 ("82s123.7f", PROM_7F, Some("pm1-1.7f")),
                 ("82s126.4a", PROM_4A, Some("pm1-4.4a")),
             ],
         ),
+        Dat::Device("z80"),
     ]
 }
 
