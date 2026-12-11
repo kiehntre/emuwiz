@@ -4462,17 +4462,9 @@ impl App {
         collapsible_section(ui, "settings_history", "Play history", false, &mut |ui| {
             super::play_history_settings::show(ui, &mut self.play_history);
         });
-        if std::mem::take(&mut self.rosetta.setup_from_research) {
-            // Arrived from the Research Centre: open this section and bring it into view, and offer the way back.
-            // The header hashes its salt as an `Id`, so this must too, or it would open a state the header never reads.
-            let id = ui.make_persistent_id(egui::Id::new("settings_ai_providers"));
-            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-                ui.ctx(),
-                id,
-                false,
-            );
-            state.set_open(true);
-            state.store(ui.ctx());
+        let open_providers = std::mem::take(&mut self.rosetta.setup_from_research);
+        if open_providers {
+            // Arrived from the Research Centre: bring the section into view (it is opened below), and offer the way back.
             ui.scroll_to_cursor(Some(egui::Align::TOP));
             self.rosetta.back_to_research = true;
         }
@@ -4482,15 +4474,16 @@ impl App {
             self.rosetta.back_to_research = false;
             self.go(Route::Tool(super::routes::ToolPage::ResearchCentre));
         }
-        collapsible_section(
-            ui,
-            "settings_ai_providers",
-            "AI Providers (for ROSETTA research)",
-            false,
-            &mut |ui| {
-                super::ai_providers::show(ui, &mut self.rosetta);
-            },
-        );
+        // Opened with egui's own `open`, so it never depends on matching the header's hashed id.
+        let mut providers = egui::CollapsingHeader::new(
+            egui::RichText::new("AI Providers (for ROSETTA research)").strong(),
+        )
+        .id_salt("settings_ai_providers")
+        .default_open(false);
+        if expand || open_providers {
+            providers = providers.open(Some(true));
+        }
+        providers.show(ui, |ui| super::ai_providers::show(ui, &mut self.rosetta));
         collapsible_section(
             ui,
             "settings_shortcuts",
